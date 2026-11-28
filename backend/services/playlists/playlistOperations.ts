@@ -651,10 +651,15 @@ async function updateStaticPlaylistLocked({
     const nextTracks = normalizedTracks.map((track, index) => {
       const current = assigned.get(index);
       if (!current) return linkedTracks.shift()!;
-      const sameTrack = buildImportTrackIdentity(track) === buildImportTrackIdentity(current);
+      const sameTrack =
+        buildImportTrackIdentity(track) === buildImportTrackIdentity(current) ||
+        (!track.albumName &&
+          !track.albumMbid &&
+          buildCoreTrackIdentity(track) === buildCoreTrackIdentity(current));
       return {
         ...track,
         ...(sameTrack && {
+          albumName: track.albumName || current.albumName,
           artistMbid: track.artistMbid || current.artistMbid,
           albumMbid: track.albumMbid || current.albumMbid,
           trackMbid: track.trackMbid || current.trackMbid,
@@ -891,6 +896,8 @@ export async function processPlaylistOperation(
         return researchPlaylistTrack(payload);
       case "library-track-research":
         return researchLibraryTrack(payload);
+      case "research-missing":
+        return downloadWorker.researchMissingTracks(unknownList(payload.playlistIds).map(String));
       case "static-playlist-delete":
         return deleteStaticPlaylist(payload);
       default:
