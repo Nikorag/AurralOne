@@ -12,12 +12,14 @@ import {
   Puzzle,
   User,
   Users,
+  Volume2,
 } from "../../components/icons";
 
 export const SETTINGS_SECTIONS = [
   { id: "profile", label: "Profile", icon: User, group: "account" },
   { id: "listening", label: "Listening", icon: Headphones, group: "account" },
   { id: "appearance", label: "Appearance", icon: Monitor, group: "account" },
+  { id: "sonos", label: "Sonos", icon: Volume2, group: "account" },
   { id: "desktop", label: "Desktop", icon: Laptop, group: "account", desktopOnly: true },
   { id: "library", label: "Library", icon: Library, group: "music" },
   { id: "downloads", label: "Downloads", icon: Download, group: "music" },
@@ -134,6 +136,12 @@ const SETTINGS_SEARCH: Record<SettingsSectionId, Record<string, SettingsSearchEn
     Theme: "presets custom colors import immersive mode artwork tint",
     "Artist pages": "YouTube music videos hide",
     Sidebar: { keywords: "environment art backdrop", when: "sidebarArt" },
+  },
+  sonos: {
+    "Sonos S2 setup":
+      "developer portal SMAPI endpoint reporting redirect integration sandbox household",
+    "Sonos S1 only": "speaker IP register custom music service customsd",
+    "Linked Sonos": "unlink revoke link account",
   },
   desktop: {
     App: "open at login startup tray menu bar run Aurral on this computer",

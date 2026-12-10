@@ -9,6 +9,7 @@ import type { AppEnv } from "./middleware/requestUser.ts";
 import { corsHeaders, securityHeaders } from "./middleware/security.ts";
 import { api, handleError } from "./routes/api.ts";
 import frontend from "./routes/frontend.ts";
+import sonos from "./routes/sonos.ts";
 import sso from "./routes/sso.ts";
 import subsonic from "./routes/subsonic.ts";
 import { runInRequestContext } from "./services/requestContext.ts";
@@ -70,6 +71,7 @@ export const app = new Hono<AppEnv>({ strict: false })
   .use("/api/users/me/password", signInLimit)
   .route("/api", api)
   .route("/", subsonic)
+  .route("/", sonos)
   .route("/", sso)
   .route("/", frontend)
   .notFound((c) =>
