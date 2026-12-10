@@ -20,7 +20,7 @@ import { parseFriendMediaPath } from "../services/friendLibraries/friendLibraryS
 import { streamLibraryAudioPath } from "../services/friendLibraries/peerClient.ts";
 import { sendFile } from "../services/fileResponses.ts";
 import { sendViaNode } from "./shared/sendViaNode.ts";
-import { sendImageFile } from "./shared/sendImageFile.ts";
+import { sendCoverArt } from "./shared/sendCoverArt.ts";
 import {
   findUniqueLibrarySong,
   getAlbum,
@@ -41,9 +41,6 @@ import {
   listArtists,
   createSubsonicPlaylist,
   deleteSubsonicPlaylist,
-  resolveCustomArtwork,
-  resolvePlaylistArtwork,
-  resolveArtworkUrl,
   resolveLibraryArtwork,
   resolveStreamPath,
   searchLibrary,
@@ -63,13 +60,11 @@ import {
   getNewestEpisodes,
   parseChannelId,
   parseEpisodeId,
-  podcastArtworkSource,
   refreshFollowedPodcasts,
   removeChannel,
   resolvePodcastAudio,
 } from "../services/subsonicPodcasts.ts";
 import { streamEpisode } from "../services/podcasts/stream.ts";
-import { warmPublicImageUrl } from "../services/imageProxyService.ts";
 import { RESPONSE_ALREADY_SENT } from "@hono/node-server/utils/response";
 import { nowPlayingSongs } from "../services/localPeople.ts";
 import {
@@ -695,49 +690,6 @@ async function handleUpdatePlaylist({ params, user, ok, fail }: SubsonicDispatch
   }
 }
 
-async function handleGetCoverArt({ c, params, user }: SubsonicDispatchContext) {
-  const id = getParameter(params, "id");
-  const size = Number(getParameter(params, "size"));
-  const podcastArt = podcastArtworkSource(user.id, id);
-  if (podcastArt) {
-    const artwork = await warmPublicImageUrl(podcastArt, "library");
-    if (!artwork) return notFound(c, "Cover art not found");
-    c.header("Cache-Control", "private, max-age=86400");
-    return c.redirect(artwork, 302);
-  }
-  const customArtwork = resolveCustomArtwork(id, user);
-  if (customArtwork) {
-    c.header("Cache-Control", "private, max-age=31536000, immutable");
-    const sent = await sendImageFile(c, customArtwork.filePath, size, {
-      contentType: customArtwork.contentType,
-      dotfiles: "deny",
-    });
-    return sent || notFound(c, "Cover art not found");
-  }
-  const playlistArtwork = await resolvePlaylistArtwork(id, user);
-  if (playlistArtwork) {
-    c.header(
-      "Cache-Control",
-      playlistArtwork.versioned ? "private, max-age=31536000, immutable" : "private, max-age=86400",
-    );
-    const sent = await sendImageFile(c, playlistArtwork.safePath, size);
-    return sent || notFound(c, "Cover art not found");
-  }
-  const libraryArtwork = await resolveLibraryArtwork(id, size);
-  if (libraryArtwork) {
-    c.header("Cache-Control", "private, max-age=86400");
-    const sent = await sendViaNode(c, sendFile, libraryArtwork.filePath, {
-      contentType: libraryArtwork.contentType,
-      dotfiles: "deny",
-    });
-    return sent || notFound(c, "Cover art not found");
-  }
-  const artworkUrl = await resolveArtworkUrl(id);
-  if (!artworkUrl) return notFound(c, "Cover art not found");
-  c.header("Cache-Control", "public, max-age=31536000, immutable");
-  return c.redirect(artworkUrl, 302);
-}
-
 function podcastEpisodeAction(
   action: (userId: number, episodeId: number) => unknown,
   params: SubsonicParams,
@@ -749,6 +701,10 @@ function podcastEpisodeAction(
   if (!rawId) return fail(10, "Required parameter is missing: id");
   const id = parseEpisodeId(rawId);
   return id && action(userId, id) ? ok() : fail(70, "Requested data was not found");
+}
+
+function handleGetCoverArt({ c, params, user }: SubsonicDispatchContext) {
+  return sendCoverArt(c, getParameter(params, "id"), Number(getParameter(params, "size")), user);
 }
 
 const SUBSONIC_HANDLERS: Partial<Record<string, SubsonicHandler>> = {

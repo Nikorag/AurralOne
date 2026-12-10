@@ -159,6 +159,7 @@ export default defineConfig({
             { slug: "using/friends" },
             { slug: "using/sharing" },
             { slug: "using/accounts" },
+            { slug: "using/sonos" },
             { slug: "using/music-aurral-org" },
             { slug: "using/connect" },
             { slug: "using/desktop" },

@@ -41,6 +41,7 @@ import scrobbling from "./scrobbling.ts";
 import historyServers from "./historyServers.ts";
 import search from "./search.ts";
 import settings from "./settings/index.ts";
+import sonosLinks from "./sonosLinks.ts";
 import hubLink from "./hubLink.ts";
 import friendLibraries from "./friendLibraries.ts";
 import people from "./people.ts";
@@ -108,6 +109,7 @@ export const api = new Hono<AppEnv>()
   .route("/", people)
   .route("/", shareLinks)
   .route("/", starPrompt)
+  .route("/", sonosLinks)
   .route("/", wrapped)
   .route("/", lidarrFeed)
   .route("/", logs)
