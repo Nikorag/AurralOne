@@ -29,7 +29,7 @@ function normalizeAlbumPriority(value: unknown) {
 }
 
 function getIntegrations() {
-  return dbOps.getSettings()?.integrations || {};
+  return dbOps.getSettings().integrations;
 }
 
 function isSlskdEnabled() {
@@ -44,7 +44,7 @@ function getSlskdPriority() {
 
 function getUsenetPriority() {
   const { key } = getUsenetClient();
-  return normalizePriority(dbOps.getSettings()?.integrations?.[key]?.priority, 20);
+  return normalizePriority(dbOps.getSettings().integrations[key]?.priority, 20);
 }
 
 function getTidarrPriority() {
@@ -53,7 +53,7 @@ function getTidarrPriority() {
 
 function getUsenetAlbumPriority() {
   const { key } = getUsenetClient();
-  return normalizeAlbumPriority(dbOps.getSettings()?.integrations?.[key]?.albumPriority);
+  return normalizeAlbumPriority(dbOps.getSettings().integrations[key]?.albumPriority);
 }
 
 function getDeemixPriority() {
@@ -64,6 +64,22 @@ function getDeemixPriority() {
 function getYtdlpPriority() {
   const ytdlp = getIntegrations().ytdlp || {};
   return normalizePriority(ytdlp.priority, 50);
+}
+
+function torrentSource<Id extends "qbittorrent" | "transmission">(
+  id: Id,
+  client: { getStatus: () => { enabled: boolean } },
+  configured: boolean,
+) {
+  const settings = getIntegrations()[id];
+  return {
+    id,
+    label: SOURCE_LABELS[id],
+    enabled: client.getStatus().enabled,
+    configured,
+    priority: normalizePriority(settings?.priority, 30),
+    albumPriority: normalizeAlbumPriority(settings?.albumPriority),
+  };
 }
 
 export function getDownloadSourceStatus() {
@@ -128,22 +144,8 @@ export function getDownloadSourceStatus() {
       configured: ytdlpConfigured,
       priority: getYtdlpPriority(),
     },
-    qbittorrent: {
-      id: "qbittorrent" as const,
-      label: SOURCE_LABELS.qbittorrent,
-      enabled: qbittorrentClient.getStatus().enabled,
-      configured: qbittorrentConfigured,
-      priority: normalizePriority(getIntegrations().qbittorrent?.priority, 30),
-      albumPriority: normalizeAlbumPriority(getIntegrations().qbittorrent?.albumPriority),
-    },
-    transmission: {
-      id: "transmission" as const,
-      label: SOURCE_LABELS.transmission,
-      enabled: transmissionClient.getStatus().enabled,
-      configured: transmissionConfigured,
-      priority: normalizePriority(getIntegrations().transmission?.priority, 30),
-      albumPriority: normalizeAlbumPriority(getIntegrations().transmission?.albumPriority),
-    },
+    qbittorrent: torrentSource("qbittorrent", qbittorrentClient, qbittorrentConfigured),
+    transmission: torrentSource("transmission", transmissionClient, transmissionConfigured),
   };
 }
 
@@ -153,6 +155,9 @@ const sourceRank = (
   source: { priority: number; albumPriority?: number | null },
   order: SourceOrder,
 ) => (order === "album" ? (source.albumPriority ?? source.priority) : source.priority);
+
+export const isDownloadSourceEnabled = (sourceId: string) =>
+  getEnabledDownloadSources().some((source) => source.id === sourceId);
 
 export function getEnabledDownloadSources(order: SourceOrder = "track") {
   const status = getDownloadSourceStatus();

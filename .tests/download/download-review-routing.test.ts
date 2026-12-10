@@ -37,6 +37,7 @@ const [
   { getScheduledLibraryScanJobId, scanRegistrySchema },
   { libraryScanQueue },
   { processSourcePipelinePayload },
+  { youtubeSongSearch },
 ] = await setupIsolatedBackend(
   "download-review-routing",
   () => import("../../backend/services/downloadJobs/downloadTracker.ts"),
@@ -55,6 +56,7 @@ const [
   () => import("../../backend/services/libraryScanWorker.ts"),
   () => import("../../backend/services/jobs/queues.ts"),
   () => import("../../backend/services/download/sourcePipeline.ts"),
+  () => import("../../backend/services/apiClients/youtube.ts"),
 );
 
 const { blockPipelineJobForReview, finalizePipelineJobSuccess } = pipelineHelpersModule;
@@ -100,8 +102,12 @@ test("yt-dlp searches a compilation track by its own artist and reverses an empt
     channel: "Raspberries - Topic",
     durationSec: 203,
   });
-  vi.spyOn(client, "search").mockImplementation(async (query: string, options = {}) => {
-    queries.push(options.songs ? `songs: ${query}` : query);
+  vi.spyOn(youtubeSongSearch, "search").mockImplementation(async (query) => {
+    queries.push(`songs: ${query}`);
+    return [];
+  });
+  vi.spyOn(client, "search").mockImplementation(async (query) => {
+    queries.push(query);
     return query.startsWith("Go All the Way") ? [song] : [];
   });
   const jobId = createTrackedJob(
@@ -408,7 +414,7 @@ test("yt-dlp auto-rejects weak title matches instead of reviewing them", async (
           id: "video-weak-title",
           title: "Artist Name - Wrong Track",
         }),
-      } as NonNullable<SourcePayload["candidate"]>,
+      },
       candidateIndex: 0,
     },
     ytdlpSource,
@@ -637,6 +643,10 @@ test("upgrade duration mismatches remain available for review", async () => {
   assert.equal(result, true);
   assert.equal(downloadTracker.getJob(upgradeJobId)?.status, "blocked");
   assert.equal(downloadTracker.getJob(upgradeJobId)?.stagingPath, candidatePath);
+  const blockedHistory = dbOps
+    .getAurralHistory({ limit: 10 })
+    .find((entry) => entry.metadata?.jobId === upgradeJobId && entry.status === "blocked");
+  assert.equal(blockedHistory?.metadata?.sourceFilename, path.basename(candidatePath));
   await access(candidatePath);
 });
 
@@ -826,7 +836,7 @@ test("a yt-dlp file waits for review while the next source is tried", async (t) 
   const { denyBlockedJob } =
     await import("../../backend/services/downloadJobs/blockedJobReview.ts");
   await denyBlockedJob(jobId);
-  assert.deepEqual(trackedJob(downloadTracker, jobId)!.deniedRemoteSources!.at(-1), [
+  assert.deepEqual(trackedJob(downloadTracker, jobId).deniedRemoteSources!.at(-1), [
     "ytdlp",
     "video-held",
   ]);
@@ -1067,7 +1077,7 @@ test("a download is tagged after it reaches the Library, so a slow download fold
 
   const job = trackedJob(downloadTracker, slskdJobId);
   assert.equal(job.status, "done", job.error ?? "no error");
-  const { common } = await parseFile(job.finalPath!);
+  const { common } = await parseFile(job.finalPath);
   assert.deepEqual(
     [job.albumName, common.album, common.trackNumber],
     ["Album Name", "Album Name", 2],

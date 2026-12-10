@@ -44,7 +44,7 @@ test("Tidarr and an indexer's known download client survive a save", async () =>
     },
   });
   assert.equal(saved.statusCode, 200);
-  const { tidarr, prowlarr } = dbOps.getSettings()!.integrations;
+  const { tidarr, prowlarr } = dbOps.getSettings().integrations;
   assert.deepEqual(tidarr, {
     enabled: true,
     url: "http://tidarr.local:8484",
@@ -81,6 +81,62 @@ test("turning aurral.org accounts off survives a save and later saves", async ()
   });
   await postSettings({ dateTimeFormat: "24h" });
   assert.equal(dbOps.getSettings().security.aurralAccounts, false);
+});
+
+test("turning aurral.org accounts off takes Aurral Connect offline right away", async () => {
+  const { setConnectConfig } = await import("../../backend/services/connect/connectStore.ts");
+  const { getConnectStatus, stopConnect, syncConnect } =
+    await import("../../backend/services/connect/connectClient.ts");
+  vi.stubGlobal("fetch", async () => {
+    throw new Error("offline");
+  });
+  setConnectConfig({ enabled: true, slug: "home", connectUrl: "https://home.aurral.dev" });
+  try {
+    await syncConnect();
+    assert.equal(getConnectStatus().state, "error");
+
+    await captureSettingsRoutes().postSettings({ security: { aurralAccounts: false } });
+    assert.equal(getConnectStatus().state, "off");
+  } finally {
+    await stopConnect();
+    setConnectConfig({ enabled: false });
+    vi.unstubAllGlobals();
+  }
+});
+
+test("turning aurral.org accounts off over Aurral Connect answers before going offline", async () => {
+  const { setConnectConfig } = await import("../../backend/services/connect/connectStore.ts");
+  const { getConnectStatus, stopConnect, syncConnect } =
+    await import("../../backend/services/connect/connectClient.ts");
+  vi.stubGlobal("fetch", async () => {
+    throw new Error("offline");
+  });
+  setConnectConfig({ enabled: true, slug: "home", connectUrl: "https://home.aurral.dev" });
+  const app = signedInAs(testUser(1, { role: "admin" }))
+    .use(async (c, next) => {
+      c.set("viaConnect", true);
+      await next();
+    })
+    .route("/", api);
+  try {
+    await syncConnect();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const saved = await app.request("/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ security: { aurralAccounts: false } }),
+    });
+    assert.equal(saved.status, 200);
+    assert.equal(getConnectStatus().state, "error");
+
+    await vi.advanceTimersByTimeAsync(150);
+    assert.equal(getConnectStatus().state, "off");
+  } finally {
+    vi.useRealTimers();
+    await stopConnect();
+    setConnectConfig({ enabled: false });
+    vi.unstubAllGlobals();
+  }
 });
 
 test("an integration setting Aurral can't read is ignored without losing the rest", () => {
@@ -168,4 +224,27 @@ test("the Library folder cannot move into or around a read-only folder", async (
   }
   dbOps.invalidateSettingsCache();
   assert.equal(dbOps.getSettings().downloadFolderPath, before);
+});
+
+test("background worker settings cache refreshes immediately after another connection writes", async (t: import("vite-plus/test").TestContext) => {
+  const { default: Database } = await import("better-sqlite3");
+  const previousGroup = process.env.AURRAL_BACKGROUND_WORKER_GROUP;
+  const writer = new Database(isolatedState.dbPath);
+  t.onTestFinished(() => {
+    writer.close();
+    if (previousGroup === undefined) delete process.env.AURRAL_BACKGROUND_WORKER_GROUP;
+    else process.env.AURRAL_BACKGROUND_WORKER_GROUP = previousGroup;
+    dbOps.invalidateSettingsCache();
+  });
+
+  dbOps.updateSettings({ integrations: { ytdlp: { enabled: true } } });
+  process.env.AURRAL_BACKGROUND_WORKER_GROUP = "download-pipeline";
+  dbOps.invalidateSettingsCache();
+  assert.equal(dbOps.getSettings().integrations.ytdlp?.enabled, true);
+
+  writer
+    .prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)")
+    .run("integrations", JSON.stringify({ ytdlp: { enabled: false } }));
+
+  assert.equal(dbOps.getSettings().integrations.ytdlp?.enabled, false);
 });

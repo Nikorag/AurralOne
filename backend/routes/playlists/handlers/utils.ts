@@ -13,6 +13,11 @@ import { splitFlowTotal } from "../../../../lib/flows.ts";
 import { logger } from "../../../services/logger.ts";
 import { isDownloadJobCancelled } from "../../../services/downloadJobs/downloadCancellation.ts";
 import { hasPermission } from "../../../services/auth.ts";
+import {
+  canAccessJob,
+  canAccessJobType,
+  canAccessPlaylistType,
+} from "../../../services/downloadJobs/jobAccess.ts";
 import { requirePermission } from "../../../middleware/guards.ts";
 import { createMiddleware } from "hono/factory";
 import * as v from "valibot";
@@ -100,14 +105,14 @@ export const markFlowMutationToken = (flowId: string) => {
 type FlowMutation = ReturnType<typeof markFlowMutationToken>;
 
 export const isFlowMutationTokenCurrent = (mutation: FlowMutation) =>
-  Boolean(mutation?.token) &&
+  Boolean(mutation.token) &&
   getLatestPlaylistOperationToken(mutation.tokenScope) === mutation.token;
 
 export const restoreFlowMutationToken = (mutation: FlowMutation) =>
   restorePlaylistOperationToken({
-    scope: mutation?.tokenScope,
-    token: mutation?.token,
-    previousToken: mutation?.previousToken,
+    scope: mutation.tokenScope,
+    token: mutation.token,
+    previousToken: mutation.previousToken,
   });
 
 export const getAccessibleFlow = (user: RequestUser | undefined, flowId: string) =>
@@ -116,32 +121,7 @@ export const getAccessibleFlow = (user: RequestUser | undefined, flowId: string)
 export const getAccessibleStaticPlaylist = (user: RequestUser | undefined, playlistId: string) =>
   flowPlaylistConfig.getStaticPlaylistForUser(user, playlistId);
 
-export const canAccessPlaylistType = (
-  user: RequestUser | undefined,
-  playlistType: string | null | undefined,
-) => {
-  const key = String(playlistType || "").trim();
-  if (!key) return false;
-  const flow = flowPlaylistConfig.getFlow(key);
-  if (flow) {
-    return flowPlaylistConfig.canUserAccessFlow(user, flow);
-  }
-  const staticPlaylist = flowPlaylistConfig.getStaticPlaylist(key);
-  if (staticPlaylist) {
-    return flowPlaylistConfig.canUserAccessStaticPlaylist(user, staticPlaylist);
-  }
-  return false;
-};
-
-export const canAccessJob = (user: RequestUser | undefined, job: DownloadJob) =>
-  canAccessPlaylistType(user, job.playlistType) ||
-  flowPlaylistConfig
-    .getStaticPlaylistsForUser(user)
-    .some((playlist) =>
-      playlist.tracks?.some(
-        (track) => String(track?.canonicalJobId || "") === String(job.id || ""),
-      ),
-    );
+export { canAccessJob };
 
 export const canManagePlaylistType = (
   user: RequestUser | undefined,
@@ -156,19 +136,12 @@ export const canManagePlaylistType = (
 export const ownerOnly = <E extends AppEnv>(c: Context<E>) =>
   c.json({ error: "Only the playlist owner can change this" }, 403);
 
-export const LIBRARY_JOB_TYPE = "library";
-
-export const canAccessJobType = (
-  user: RequestUser | undefined,
-  playlistType: string | null | undefined,
-) => playlistType === LIBRARY_JOB_TYPE || canAccessPlaylistType(user, playlistType);
-
 export const filterJobsForUser = <T extends Pick<DownloadJob, "playlistId" | "playlistType">>(
   user: RequestUser | undefined,
   jobs: T[] | null | undefined,
 ) =>
   (Array.isArray(jobs) ? jobs : []).filter((job) =>
-    canAccessJobType(user, job?.playlistId || job?.playlistType),
+    canAccessJobType(user, job.playlistId || job.playlistType),
   );
 
 export const queueFlowSideEffect = (kind: string, labelPrefix: string, flowId: string) => {
@@ -201,8 +174,8 @@ export function canAccessJobThroughPlaylist(
   if (job.playlistType === safePlaylistId || job.playlistId === safePlaylistId) return true;
   const staticPlaylist = flowPlaylistConfig.getStaticPlaylist(safePlaylistId);
   return (
-    staticPlaylist?.tracks?.some(
-      (track) => String(track?.canonicalJobId || "") === String(job.id || ""),
+    staticPlaylist?.tracks.some(
+      (track) => String(track.canonicalJobId || "") === String(job.id || ""),
     ) === true
   );
 }

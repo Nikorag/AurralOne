@@ -19,10 +19,12 @@ import { discardReviewFile } from "./reviewFiles.ts";
 import { logger } from "../logger.ts";
 import { asAppError } from "../../../lib/errors.ts";
 import { recordTrackJobFailed } from "../aurralHistoryService.ts";
+import { registerLocalApprovalFollowUps } from "./downloadOwnerClient.ts";
 
 const approvalFollowUps = new Set<Promise<void>>();
 
 export const hasApprovalFollowUps = () => approvalFollowUps.size > 0;
+registerLocalApprovalFollowUps(hasApprovalFollowUps);
 
 const getBlockedJob = (jobId: string) => {
   const job = downloadTracker.getJob(jobId);
@@ -148,11 +150,12 @@ export async function retryStaleReviews(now = Date.now()) {
   let retried = 0;
   for (const job of downloadTracker.getByStatus("blocked")) {
     const expired = job.completedAt != null && job.completedAt <= cutoff;
-    const options = !(await reviewFileExists(job))
-      ? { reason: "Review file is gone", fileGone: true }
-      : expired
-        ? { reason: "Review timed out" }
-        : null;
+    let options: { reason: string; fileGone?: boolean } | null = null;
+    if (!(await reviewFileExists(job))) {
+      options = { reason: "Review file is gone", fileGone: true };
+    } else if (expired) {
+      options = { reason: "Review timed out" };
+    }
     if (!options) continue;
     const outcome = await denyBlockedJob(job.id, options);
     if (outcome.status === 200) retried += 1;

@@ -39,7 +39,93 @@ function toNumber(value: string, fallback: number) {
 }
 
 const readProwlarr = (settings: ServerSettings["settings"]): ProwlarrDraft =>
-  settings.integrations?.prowlarr || {};
+  settings.integrations.prowlarr;
+
+function ProwlarrIndexersTable({
+  connected,
+  loadingIndexers,
+  indexers,
+  indexerState,
+  updateIndexer,
+  torrentClients,
+}: {
+  torrentClients: string;
+  connected: boolean;
+  loadingIndexers: boolean;
+  indexers: ProwlarrIndexer[];
+  indexerState: (indexer: ProwlarrIndexer) => ProwlarrIndexerOverride;
+  updateIndexer: (id: number, entry: ProwlarrIndexerOverride) => void;
+}) {
+  if (!connected) {
+    return <p className="settings-group__note">Connect Prowlarr to load its indexers.</p>;
+  }
+  if (indexers.length === 0) {
+    if (loadingIndexers) return null;
+    return <p className="settings-group__note">Prowlarr returned no audio indexers.</p>;
+  }
+  return (
+    <div className="settings-table-wrap">
+      <table className="settings-table">
+        <thead>
+          <tr>
+            <th scope="col">Indexer</th>
+            <th scope="col">Type</th>
+            <th scope="col">Download client</th>
+            <th scope="col" className="settings-table__actions">
+              Use
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          {indexers.map((indexer) => {
+            const state = indexerState(indexer);
+            return (
+              <tr key={indexer.id}>
+                <td>
+                  {indexer.name}
+                  {indexer.enabledInProwlarr === false ? (
+                    <span className="downloads-muted"> Off in Prowlarr</span>
+                  ) : null}
+                </td>
+                <td>{indexer.protocol === "torrent" ? "Torrent" : "Usenet"}</td>
+                <td>
+                  {indexer.protocol === "torrent" ? (
+                    torrentClients
+                  ) : (
+                    <Select
+                      aria-label={`${indexer.name} download client`}
+                      value={state.downloadClient ?? ""}
+                      onChange={(downloadClient) =>
+                        updateIndexer(indexer.id, {
+                          enabled: state.enabled,
+                          priority: state.priority,
+                          ...(downloadClient && { downloadClient }),
+                        })
+                      }
+                      options={[{ value: "", label: "Automatic" }, ...DOWNLOAD_CLIENT_OPTIONS]}
+                    />
+                  )}
+                </td>
+                <td className="settings-table__actions">
+                  <PillToggle
+                    checked={state.enabled}
+                    aria-label={`Use ${indexer.name} in Aurral`}
+                    onChange={(event) =>
+                      updateIndexer(indexer.id, {
+                        ...state,
+                        enabled: event.target.checked,
+                      })
+                    }
+                  />
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
 
 export function prowlarrServiceStatus({ settings, health }: ServerSettings) {
   const prowlarr = readProwlarr(settings);
@@ -47,6 +133,13 @@ export function prowlarrServiceStatus({ settings, health }: ServerSettings) {
     prowlarr.enabled === true,
     health?.prowlarrConfigured || Boolean(prowlarr.url && prowlarr.apiKey),
   );
+}
+
+function torrentClientNames(settings: ServerSettings["settings"]) {
+  const names = [];
+  if (settings.integrations.qbittorrent.enabled) names.push("qBittorrent");
+  if (settings.integrations.transmission.enabled) names.push("Transmission");
+  return names.join(" or ") || "qBittorrent";
 }
 
 export function ProwlarrDetail() {
@@ -64,13 +157,7 @@ export function ProwlarrDetail() {
     staleTime: 60_000,
   });
   const indexers: ProwlarrIndexer[] = connected ? indexersQuery.data?.indexers || [] : [];
-  const torrentClients =
-    [
-      settings.integrations?.qbittorrent?.enabled && "qBittorrent",
-      settings.integrations?.transmission?.enabled && "Transmission",
-    ]
-      .filter(Boolean)
-      .join(" or ") || "qBittorrent";
+  const torrentClients = torrentClientNames(settings);
   const loadingIndexers = indexersQuery.isFetching;
 
   const update = (patch: ProwlarrDraft) => {
@@ -99,7 +186,7 @@ export function ProwlarrDetail() {
       prowlarr.indexers?.[String(indexer.id)] || {};
     return {
       enabled: override.enabled !== false,
-      priority: override.priority ?? indexer.priority ?? 25,
+      priority: override.priority ?? indexer.priority,
       ...(override.downloadClient && { downloadClient: override.downloadClient }),
     };
   };
@@ -107,7 +194,7 @@ export function ProwlarrDetail() {
   const refreshIndexers = async () => {
     try {
       const { data } = await indexersQuery.refetch({ throwOnError: true });
-      const count = data?.indexers?.length || 0;
+      const count = data?.indexers.length || 0;
       if (count > 0) showSuccess(`Loaded ${count} indexer(s)`);
       else showInfo("No usable audio indexers found in Prowlarr");
     } catch (error) {
@@ -165,7 +252,7 @@ export function ProwlarrDetail() {
             type="url"
             placeholder="http://localhost:9696"
             autoComplete="off"
-            value={prowlarr.url || ""}
+            value={prowlarr.url ?? ""}
             onChange={(event) => update({ url: event.target.value })}
           />
         </SettingsRow>
@@ -174,7 +261,7 @@ export function ProwlarrDetail() {
             id="prowlarr-api-key"
             type="password"
             autoComplete="off"
-            value={prowlarr.apiKey || ""}
+            value={prowlarr.apiKey ?? ""}
             onChange={(event) => update({ apiKey: event.target.value })}
           />
         </SettingsRow>
@@ -185,8 +272,14 @@ export function ProwlarrDetail() {
             disabled={testing || loadingIndexers}
             onClick={test}
           >
-            {testing ? <DotLoader size="xs" label={null} /> : null}
-            {testing ? "Testing…" : "Test connection"}
+            {testing ? (
+              <>
+                <DotLoader size="xs" label={null} />
+                Testing…
+              </>
+            ) : (
+              "Test connection"
+            )}
           </button>
         </SettingsActions>
       </SettingsGroup>
@@ -199,110 +292,70 @@ export function ProwlarrDetail() {
             disabled={loadingIndexers || !connected}
             onClick={refreshIndexers}
           >
-            {loadingIndexers ? <DotLoader size="xs" label={null} /> : null}
-            {loadingIndexers ? "Refreshing…" : "Refresh"}
+            {loadingIndexers ? (
+              <>
+                <DotLoader size="xs" label={null} />
+                Refreshing…
+              </>
+            ) : (
+              "Refresh"
+            )}
           </button>
         }
       >
-        {!connected ? (
-          <p className="settings-group__note">Connect Prowlarr to load its indexers.</p>
-        ) : indexers.length === 0 ? (
-          loadingIndexers ? null : (
-            <p className="settings-group__note">Prowlarr returned no audio indexers.</p>
-          )
-        ) : (
-          <div className="settings-table-wrap">
-            <table className="settings-table">
-              <thead>
-                <tr>
-                  <th scope="col">Indexer</th>
-                  <th scope="col">Type</th>
-                  <th scope="col">Download client</th>
-                  <th scope="col" className="settings-table__actions">
-                    Use
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {indexers.map((indexer) => {
-                  const state = indexerState(indexer);
-                  return (
-                    <tr key={indexer.id}>
-                      <td>
-                        {indexer.name}
-                        {indexer.enabledInProwlarr === false ? (
-                          <span className="downloads-muted"> Off in Prowlarr</span>
-                        ) : null}
-                      </td>
-                      <td>{indexer.protocol === "torrent" ? "Torrent" : "Usenet"}</td>
-                      <td>
-                        {indexer.protocol === "torrent" ? (
-                          torrentClients
-                        ) : (
-                          <Select
-                            aria-label={`${indexer.name} download client`}
-                            value={state.downloadClient ?? ""}
-                            onChange={(downloadClient) =>
-                              updateIndexer(indexer.id, {
-                                enabled: state.enabled,
-                                priority: state.priority,
-                                ...(downloadClient && { downloadClient }),
-                              })
-                            }
-                            options={[
-                              { value: "", label: "Automatic" },
-                              ...DOWNLOAD_CLIENT_OPTIONS,
-                            ]}
-                          />
-                        )}
-                      </td>
-                      <td className="settings-table__actions">
-                        <PillToggle
-                          checked={state.enabled}
-                          aria-label={`Use ${indexer.name} in Aurral`}
-                          onChange={(event) =>
-                            updateIndexer(indexer.id, {
-                              ...state,
-                              enabled: event.target.checked,
-                            })
-                          }
-                        />
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
+        <ProwlarrIndexersTable
+          connected={connected}
+          loadingIndexers={loadingIndexers}
+          indexers={indexers}
+          indexerState={indexerState}
+          updateIndexer={updateIndexer}
+          torrentClients={torrentClients}
+        />
       </SettingsGroup>
-      {indexers.length > 0 ? (
-        <SettingsAdvancedGroup>
-          <p className="settings-group__note">Indexers with a lower priority are searched first.</p>
-          {indexers.map((indexer) => {
-            const state = indexerState(indexer);
-            const id = `prowlarr-indexer-${indexer.id}-priority`;
-            return (
-              <SettingsRow key={indexer.id} label={indexer.name} htmlFor={id}>
-                <SettingsInput
-                  id={id}
-                  className="downloads-priority"
-                  type="number"
-                  min="1"
-                  max="1000"
-                  value={state.priority}
-                  onChange={(event) =>
-                    updateIndexer(indexer.id, {
-                      ...state,
-                      priority: toNumber(event.target.value, indexer.priority || 25),
-                    })
-                  }
-                />
-              </SettingsRow>
-            );
-          })}
-        </SettingsAdvancedGroup>
-      ) : null}
+      <ProwlarrPrioritiesGroup
+        indexers={indexers}
+        indexerState={indexerState}
+        updateIndexer={updateIndexer}
+      />
     </SettingsPage>
+  );
+}
+
+function ProwlarrPrioritiesGroup({
+  indexers,
+  indexerState,
+  updateIndexer,
+}: {
+  indexers: ProwlarrIndexer[];
+  indexerState: (indexer: ProwlarrIndexer) => ProwlarrIndexerOverride;
+  updateIndexer: (id: number, entry: ProwlarrIndexerOverride) => void;
+}) {
+  if (indexers.length === 0) return null;
+  return (
+    <SettingsAdvancedGroup>
+      <p className="settings-group__note">Indexers with a lower priority are searched first.</p>
+      {indexers.map((indexer) => {
+        const state = indexerState(indexer);
+        const id = `prowlarr-indexer-${indexer.id}-priority`;
+        return (
+          <SettingsRow key={indexer.id} label={indexer.name} htmlFor={id}>
+            <SettingsInput
+              id={id}
+              className="downloads-priority"
+              type="number"
+              min="1"
+              max="1000"
+              value={state.priority}
+              onChange={(event) =>
+                updateIndexer(indexer.id, {
+                  ...state,
+                  priority: toNumber(event.target.value, indexer.priority || 25),
+                })
+              }
+            />
+          </SettingsRow>
+        );
+      })}
+    </SettingsAdvancedGroup>
   );
 }

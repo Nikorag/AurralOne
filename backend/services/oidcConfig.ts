@@ -1,6 +1,7 @@
 import * as v from "valibot";
 import { decryptWithKey, encryptWithKey } from "../config/encryption.ts";
-import { dbOps, getOrCreateEncryptionKey } from "../db/helpers/settings.ts";
+import { dbOps } from "../db/helpers/index.ts";
+import { getOrCreateEncryptionKey } from "../db/helpers/settings.ts";
 import { lenient } from "../db/helpers/storedSchemas.ts";
 
 const SETTING_KEY = "oidc";
@@ -33,7 +34,21 @@ const ENV_NAMES = {
 
 export type OidcField = keyof typeof ENV_NAMES;
 type TextField = Exclude<OidcField, "enabled" | "clientSecret">;
-const OIDC_FIELDS = Object.keys(ENV_NAMES) as OidcField[];
+const OIDC_FIELDS: OidcField[] = [
+  "enabled",
+  "issuer",
+  "clientId",
+  "clientSecret",
+  "redirectUri",
+  "tokenEndpointAuthMethod",
+  "scopes",
+  "usernameClaim",
+  "defaultRole",
+  "adminUsers",
+  "groupsClaim",
+  "adminGroups",
+  "logoutUrl",
+];
 
 const text = lenient(v.string());
 const storedSchema = v.looseObject({
@@ -77,9 +92,21 @@ export function resolveOidcConfig() {
   const storedSecret = stored?.clientSecret
     ? String(decryptWithKey(stored.clientSecret, getOrCreateEncryptionKey()) ?? "").trim()
     : "";
-  const locked = Object.fromEntries(
-    OIDC_FIELDS.map((field) => [field, !!envValue(field)]),
-  ) as Record<OidcField, boolean>;
+  const locked: Record<OidcField, boolean> = {
+    enabled: !!envValue("enabled"),
+    issuer: !!envValue("issuer"),
+    clientId: !!envValue("clientId"),
+    clientSecret: !!envValue("clientSecret"),
+    redirectUri: !!envValue("redirectUri"),
+    tokenEndpointAuthMethod: !!envValue("tokenEndpointAuthMethod"),
+    scopes: !!envValue("scopes"),
+    usernameClaim: !!envValue("usernameClaim"),
+    defaultRole: !!envValue("defaultRole"),
+    adminUsers: !!envValue("adminUsers"),
+    groupsClaim: !!envValue("groupsClaim"),
+    adminGroups: !!envValue("adminGroups"),
+    logoutUrl: !!envValue("logoutUrl"),
+  };
   return {
     enabled: enabledEnv ? enabledEnv === "true" : stored?.enabled === true,
     issuer: pick("issuer"),

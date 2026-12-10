@@ -1,6 +1,7 @@
 import type { Context } from "hono";
 import { createMiddleware } from "hono/factory";
 import type { AppEnv } from "./requestUser.ts";
+import { DESKTOP_ORIGIN } from "../../lib/desktop.ts";
 import { getOidcCspDomain } from "../services/oidcConfig.ts";
 
 const isPublic = (c: Context<AppEnv>) => {
@@ -8,7 +9,8 @@ const isPublic = (c: Context<AppEnv>) => {
   return (
     path === "/rest" ||
     path.startsWith("/rest/") ||
-    ((method === "GET" || method === "HEAD") && path.startsWith("/api/image-proxy/"))
+    ((method === "GET" || method === "HEAD") &&
+      (path.startsWith("/api/image-proxy/") || path.startsWith("/api/deezer/preview/")))
   );
 };
 
@@ -25,13 +27,16 @@ const allowedOrigins = new Set(
 );
 
 const isAllowed = (origin: string, path: string) =>
-  allowedOrigins.has(origin) || (origin === appOrigin && path.startsWith("/api/"));
+  allowedOrigins.has(origin) ||
+  ((origin === appOrigin || origin === DESKTOP_ORIGIN) && path.startsWith("/api/"));
 
 export const corsHeaders = createMiddleware<AppEnv>(async (c, next) => {
   const publicRoute = isPublic(c);
   if (!publicRoute) c.res.headers.append("Vary", "Origin");
   const origin = c.req.header("origin") ?? "";
-  const allowOrigin = publicRoute ? "*" : isAllowed(origin, c.req.path) ? origin : null;
+  let allowOrigin: string | null = null;
+  if (publicRoute) allowOrigin = "*";
+  else if (isAllowed(origin, c.req.path)) allowOrigin = origin;
   if (!allowOrigin) return next();
   c.res.headers.set("Access-Control-Allow-Origin", allowOrigin);
   c.res.headers.set(
@@ -45,6 +50,8 @@ export const corsHeaders = createMiddleware<AppEnv>(async (c, next) => {
   return c.body(null, 204);
 });
 
+const shareOrigin = (process.env.AURRAL_SHARE_ORIGIN || "https://aurral.org").replace(/\/+$/, "");
+
 const buildCsp = (oidcDomain: string) =>
   [
     "default-src 'self'",
@@ -56,7 +63,7 @@ const buildCsp = (oidcDomain: string) =>
     "script-src 'self'",
     "script-src-attr 'none'",
     "style-src 'self' 'unsafe-inline'",
-    `connect-src ${["'self'", "ws:", "wss:", process.env.AUTH_PROXY_DOMAIN, oidcDomain]
+    `connect-src ${["'self'", "ws:", "wss:", shareOrigin, process.env.AUTH_PROXY_DOMAIN, oidcDomain]
       .filter(Boolean)
       .join(" ")}`,
     "media-src 'self' data: blob: https:",

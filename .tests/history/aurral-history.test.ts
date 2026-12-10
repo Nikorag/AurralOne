@@ -1,6 +1,7 @@
 import { requireFixture } from "../playlists/fixtures.ts";
 import { test, beforeEach, afterAll, vi } from "vite-plus/test";
 import assert from "node:assert/strict";
+import type { RequestUser } from "../../backend/middleware/requestUser.ts";
 
 import {
   setupIsolatedBackend,
@@ -28,6 +29,8 @@ const { downloadTracker } = await import("../../backend/services/downloadJobs/do
 const { upsertLibraryArtist, upsertLibraryAlbum, upsertLibraryTrack, linkLibraryAlbumTrack } =
   await import("../../backend/services/libraryMediaStore.ts");
 const { insertJob } = await import("../helpers/jobs.ts");
+const { flowPlaylistConfig } =
+  await import("../../backend/services/playlists/flowPlaylistConfig.ts");
 const { dbOps } = await import("../../backend/db/helpers/index.ts");
 
 beforeEach(() => {
@@ -455,10 +458,12 @@ test("getAurralHistoryRequests fails stale active download history, but not a tr
       createdAt: Date.now() - 20 * 60 * 1000,
     });
     downloadTracker.setDownloading(jobId);
-    const job = downloadTracker.getJob(jobId);
-    assert.ok(job != null);
-    job.createdAt = Date.now() - 20 * 60 * 1000;
-    job.startedAt = job.createdAt;
+    const staleAt = Date.now() - 20 * 60 * 1000;
+    db.prepare("UPDATE download_jobs SET created_at = ?, started_at = ? WHERE id = ?").run(
+      staleAt,
+      staleAt,
+      jobId,
+    );
     return jobId;
   };
   const jobId = staleDownload("Stale Song");
@@ -519,6 +524,13 @@ test("reading a Review queue bigger than history keeps older activity", async ()
     downloadTracker.setBlocked(jobId, "blocked-duration-mismatch");
     return jobId;
   });
+  const cancellingId = downloadTracker.addJob(
+    { artistName: "Artist", trackName: "Cancelling Song" },
+    "playlist-1",
+  );
+  assert.ok(cancellingId != null);
+  downloadTracker.setDownloading(cancellingId);
+  downloadTracker.setCancelRequested(cancellingId);
 
   await getAurralHistoryRequests();
   const entries = await getAurralHistoryRequests();
@@ -527,6 +539,53 @@ test("reading a Review queue bigger than history keeps older activity", async ()
   const blocked = entries.filter((item) => item.status === "blocked");
   assert.equal(blocked.length, blockedIds.length);
   assert.ok(blocked.every((item) => item.subtitle === "blocked-duration-mismatch"));
+  assert.equal(entries.find((item) => item.jobId === cancellingId)?.statusLabel, "Cancelling");
+});
+
+test("the history count limit keeps the track rows of an album grab that is still stored", () => {
+  const day = 24 * 60 * 60 * 1000;
+  const now = Date.now();
+  const grabId = "aurral-album_grab-leader";
+  const trackRow = (jobId: string, age: number, albumGrabId?: string) => ({
+    id: `aurral-track_download-${jobId}`,
+    kind: "track_download",
+    title: `Downloaded ${jobId}`,
+    status: "completed",
+    metadata: { jobId, ...(albumGrabId && { albumGrabId }) },
+    createdAt: now - age,
+  });
+  dbOps.insertAurralHistory({
+    id: grabId,
+    kind: "album_grab",
+    title: "Live Album",
+    status: "processing",
+    metadata: { id: grabId, memberJobIds: ["first", "second"] },
+    createdAt: now,
+  });
+  dbOps.insertAurralHistory(trackRow("first", 3 * day, grabId));
+  dbOps.insertAurralHistory(trackRow("second", 2 * day, grabId));
+  dbOps.insertAurralHistory(trackRow("no-grab", 4 * day));
+  dbOps.insertAurralHistory(trackRow("grab-gone", 5 * day, "aurral-album_grab-gone"));
+  db.prepare(
+    "INSERT INTO aurral_history (id, kind, title, status, metadata, created_at) VALUES (?, 'track_download', 'Unreadable', 'completed', '{not json', ?)",
+  ).run("aurral-track_download-unreadable", now - 6 * day);
+  for (let index = 0; index < 6; index += 1) {
+    dbOps.insertAurralHistory(trackRow(`filler-${index}`, day + index * 1000));
+  }
+  const stored = () =>
+    dbOps
+      .getAurralHistory({ limit: 100 })
+      .map((entry) => entry.id.replace("aurral-track_download-", ""))
+      .sort();
+
+  dbOps.pruneAurralHistory({ maxEntries: 4 });
+
+  assert.deepEqual(stored(), [grabId, "filler-0", "first", "second"].sort());
+
+  dbOps.deleteAurralHistoryById(grabId);
+  dbOps.pruneAurralHistory({ maxEntries: 1 });
+
+  assert.deepEqual(stored(), ["filler-0"]);
 });
 
 test("blocked track download history exposes source filename", async () => {
@@ -745,6 +804,45 @@ test.each([
   },
 );
 
+test("track activity labels a known plugin source and leaves unknown plugins blank", async () => {
+  db.prepare("INSERT INTO plugins (id, manifest, enabled, updated_at) VALUES (?, ?, ?, ?)").run(
+    "monochrome",
+    JSON.stringify({
+      id: "monochrome",
+      name: "Monochrome",
+      version: "1.0.0",
+      api: 1,
+      downloadSource: { tracks: true },
+    }),
+    1,
+    Date.now(),
+  );
+  const pluginJobId = downloadTracker.addJob(
+    { artistName: "Artist", trackName: "Plugin Song" },
+    "library",
+  );
+  const missingJobId = downloadTracker.addJob(
+    { artistName: "Artist", trackName: "Missing Plugin Song" },
+    "library",
+  );
+  assert.ok(pluginJobId != null && missingJobId != null);
+  downloadTracker.updateDownloadMetadata(pluginJobId, {
+    downloadSource: "plugin:monochrome",
+    downloadClient: "plugin:monochrome",
+  });
+  downloadTracker.updateDownloadMetadata(missingJobId, {
+    downloadSource: "plugin:missing",
+    downloadClient: "plugin:missing",
+  });
+
+  const entries = await getAurralHistoryRequests();
+  const plugin = entries.find((item) => item.jobId === pluginJobId);
+  const missing = entries.find((item) => item.jobId === missingJobId);
+  assert.equal(plugin?.source, "unknown");
+  assert.equal(plugin?.sourceSummary, "Monochrome");
+  assert.equal(missing?.sourceSummary, undefined);
+});
+
 test("track activity preserves an unknown source until a provider is selected", async () => {
   const jobId = downloadTracker.addJob({ artistName: "Artist", trackName: "Song" }, "library");
   assert.ok(jobId != null);
@@ -797,3 +895,115 @@ test.each([null, "deemix"])(
     assert.equal((await entry()).source, downloadSource || "unknown");
   },
 );
+
+test("activity tells each viewer which downloads they can control and review", async () => {
+  const requester = { id: 3, username: "requester", role: "user", permissions: {} };
+  const flow = flowPlaylistConfig.createFlow({ name: "Requester Flow", ownerUserId: requester.id });
+  const add = (trackName: string, playlistId: string) =>
+    requireFixture(downloadTracker.addJob({ artistName: "Artist", trackName }, playlistId));
+  const pending = add("Pending", "library");
+  const held = add("Held", "library");
+  const inFlow = add("In flow", flow.id);
+  const orphaned = add("Orphaned", "deleted-playlist");
+  downloadTracker.setBlocked(held, "blocked-duration-mismatch");
+  const removed = "removed-job";
+  for (const jobId of [pending, held, removed]) {
+    recordTrackJobQueued({ id: jobId, trackName: "Song", playlistId: "library" }, requester);
+  }
+
+  const both = { canControl: true, canReview: true };
+  const neither = { canControl: false, canReview: false };
+  const access = { accessPlaylists: true };
+  const actionsFor = async (user: RequestUser) =>
+    Object.fromEntries(
+      (await getAurralHistoryRequests(user)).map((item) => [
+        String(item.jobId),
+        { canControl: item.canControl, canReview: item.canReview },
+      ]),
+    );
+
+  assert.deepEqual(await actionsFor({ ...requester, id: 1, role: "admin" }), {
+    [pending]: both,
+    [held]: both,
+    [inFlow]: both,
+    [orphaned]: { canControl: false, canReview: true },
+    [removed]: neither,
+  });
+  assert.deepEqual(await actionsFor({ ...requester, permissions: access }), {
+    [pending]: both,
+    [held]: both,
+    [inFlow]: both,
+    [removed]: neither,
+  });
+  assert.deepEqual(await actionsFor(requester), {
+    [pending]: { canControl: true, canReview: false },
+    [held]: { canControl: true, canReview: false },
+    [inFlow]: neither,
+    [removed]: neither,
+  });
+  assert.deepEqual(await actionsFor({ ...requester, id: 4, permissions: access }), {
+    [pending]: neither,
+    [held]: neither,
+    [removed]: neither,
+  });
+});
+
+test("completed library downloads without an album MBID link to their indexed Library album", async () => {
+  const artist = upsertLibraryArtist({
+    identityKey: "name:local-artist",
+    name: "Local Artist",
+  });
+  const album = upsertLibraryAlbum({
+    identityKey: `artist:${artist.id}:local-album`,
+    artistId: artist.id,
+    title: "Local Album",
+  });
+  const track = upsertLibraryTrack({
+    identityKey: `artist:${artist.id}:local-song`,
+    artistName: "Local Artist",
+    title: "Local Song",
+  });
+  linkLibraryAlbumTrack({ albumId: album.id, trackId: track.id });
+  const filePath = "/tmp/local-artist/local-album/01-local-song.flac";
+  const now = Date.now();
+  db.prepare(
+    `INSERT INTO library_media_files (track_id, album_id, path, source, available, created_at, updated_at)
+     VALUES (?, ?, ?, 'aurral', 1, ?, ?)`,
+  ).run(track.id, album.id, filePath, now, now);
+
+  const jobId = downloadTracker.addJob(
+    { artistName: "Local Artist", trackName: "Local Song" },
+    "library",
+  );
+  assert.ok(jobId != null);
+  downloadTracker.setDone(jobId, filePath, "Local Album");
+  const job = requireFixture(downloadTracker.getJob(jobId));
+  const completed = recordTrackJobCompleted(job);
+  assert.equal(completed?.href, `/album/${album.id}`);
+
+  const entries = await getAurralHistoryRequests();
+  assert.equal(entries.find((item) => item.jobId === jobId)?.href, `/album/${album.id}`);
+
+  db.prepare("UPDATE aurral_history SET href = NULL WHERE id = ?").run(
+    requireFixture(completed).id,
+  );
+  const backfilled = await getAurralHistoryRequests();
+  assert.equal(backfilled.find((item) => item.jobId === jobId)?.href, `/album/${album.id}`);
+
+  upsertAurralHistory({
+    referenceId: jobId,
+    kind: "track_download",
+    title: "Downloaded Local Song",
+    status: "completed",
+    href: `/album/${album.id}`,
+    metadata: { jobId, trackName: "Local Song", artistName: "Local Artist", playlistId: "library" },
+  });
+  const updated = upsertAurralHistory({
+    referenceId: jobId,
+    kind: "track_download",
+    title: "Downloaded Local Song again",
+    status: "completed",
+    metadata: { jobId, trackName: "Local Song", artistName: "Local Artist", playlistId: "library" },
+  });
+  assert.equal(updated?.href, `/album/${album.id}`);
+});

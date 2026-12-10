@@ -15,7 +15,7 @@ import {
 } from "./editorialPlaylists.ts";
 import { getAurralPlaylist, importAurralPlaylist, withOwnedTracks } from "./aurralPlaylists.ts";
 import { getUserMix, getUserMixes, visiblePeople, type Mix } from "./mixes.ts";
-import { browseCoverTemplate, browseCoverUrl, type BrowseCover } from "./browseCovers.ts";
+import { browseCoverStyle, browseCoverUrl, type BrowseCover } from "./browseCovers.ts";
 import {
   BLEND_MIX_PREFIX,
   FRIEND_BLEND_MIX_PREFIX,
@@ -61,14 +61,13 @@ function mixCovers(mixes: Mix[]) {
   return mixes.map((mix): BrowseCover => {
     const seed = mix.artistId ? artistStmt.get(mix.artistId) : undefined;
     const lead = leads.get(mix.trackIds[0] ?? -1);
+    let artist: BrowseCover["artist"] = null;
+    if (seed) artist = { artistName: seed.name, artistMbid: seed.mbid };
+    else if (lead) artist = { artistName: lead.artist, artistMbid: lead.artistMbid };
     return {
       title: mix.name,
-      template: browseCoverTemplate("mix", mix.id),
-      artist: seed
-        ? { artistName: seed.name, artistMbid: seed.mbid }
-        : lead
-          ? { artistName: lead.artist, artistMbid: lead.artistMbid }
-          : null,
+      ...browseCoverStyle("mix", mix.id),
+      artist,
     };
   });
 }
@@ -77,7 +76,7 @@ const discoveryCover = (playlist: { id: string; name: string; tracks: CatalogTra
   const lead = playlist.tracks[0];
   return {
     title: playlist.name,
-    template: browseCoverTemplate("discovery", playlist.id),
+    ...browseCoverStyle("discovery", playlist.id),
     artist: lead ? { artistName: lead.artistName, artistMbid: lead.artistMbid ?? null } : null,
   } satisfies BrowseCover;
 };
@@ -85,7 +84,7 @@ const discoveryCover = (playlist: { id: string; name: string; tracks: CatalogTra
 const communityCover = (id: string, title: string, artist: string | null | undefined) =>
   ({
     title,
-    template: browseCoverTemplate("community", id),
+    ...browseCoverStyle("community", id),
     artist: artist ? { artistName: artist, artistMbid: null } : null,
   }) satisfies BrowseCover;
 
@@ -219,7 +218,7 @@ export async function getBrowsePlaylist(user: RequestUser, provider: BrowseProvi
           trackName: track.title,
           albumName: track.albumTitle,
           durationMs: track.durationMs,
-          preview_url: deezerPreviewSearchPath(track.artistName, track.title),
+          preview_url: deezerPreviewSearchPath(track.artistName, track.title, track.durationMs),
           artworkUrl: track.albumMbid ? releaseGroupCoverImageUrl(track.albumMbid) : null,
           deezerAlbumId: null,
         })),

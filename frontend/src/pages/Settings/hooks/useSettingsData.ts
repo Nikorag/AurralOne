@@ -239,7 +239,8 @@ export function useSettingsData(showSuccess: Toast, showError: Toast) {
         refetchSettings({ throwOnError: true }),
         refetchDownloadClients({ throwOnError: false }),
       ]);
-      const savedSettings = settingsResult.data!;
+      const savedSettings = settingsResult.data;
+      if (!savedSettings) throw new Error("Settings response missing data");
       const updatedSettings = normalizeSettings(savedSettings);
       const savedSnapshot = structuredClone(updatedSettings);
       settingsRef.current = updatedSettings;
@@ -264,7 +265,7 @@ export function useSettingsData(showSuccess: Toast, showError: Toast) {
   }, [refetchDownloadClients, refetchSettings, refreshHealth]);
 
   useEffect(() => {
-    fetchSettings();
+    void Promise.resolve().then(() => fetchSettings());
   }, [fetchSettings]);
 
   useEffect(() => {
@@ -287,7 +288,6 @@ export function useSettingsData(showSuccess: Toast, showError: Toast) {
 
   const persistSettings = useCallback(
     async (settingsToSave: SettingsState) => {
-      if (!settingsToSave) return false;
       try {
         const savedSettings = await saveSettings(settingsToSave);
         const normalizedSettings = normalizeSettings(savedSettings);
@@ -298,18 +298,20 @@ export function useSettingsData(showSuccess: Toast, showError: Toast) {
 
         if (settingsRef.current === settingsToSave) {
           settingsRef.current = normalizedSettings;
-          if (mountedRef.current) setSettingsState(normalizedSettings);
           hasUnsavedChangesRef.current = false;
-          if (mountedRef.current) setHasUnsavedChanges(false);
+          if (mountedRef.current) {
+            setSettingsState(normalizedSettings);
+            setHasUnsavedChanges(false);
+          }
         } else {
           const stillDirty = checkForChanges(settingsRef.current, normalizedSettings);
           hasUnsavedChangesRef.current = stillDirty;
           if (mountedRef.current) setHasUnsavedChanges(stillDirty);
-          if (
+          const shouldQueueFollowUp =
             stillDirty &&
             !saveTimerRef.current &&
-            queryClient.isMutating({ mutationKey: SETTINGS_SAVE_KEY }) === 0
-          ) {
+            queryClient.isMutating({ mutationKey: SETTINGS_SAVE_KEY }) === 0;
+          if (shouldQueueFollowUp) {
             saveTimerRef.current = setTimeout(() => {
               saveTimerRef.current = null;
               persistSettingsRef.current?.(settingsRef.current);
@@ -333,7 +335,9 @@ export function useSettingsData(showSuccess: Toast, showError: Toast) {
     [saveSettings, showError],
   );
 
-  persistSettingsRef.current = persistSettings;
+  useEffect(() => {
+    persistSettingsRef.current = persistSettings;
+  }, [persistSettings]);
 
   const flushSettings = useCallback(() => {
     if (hasUnsavedChangesRef.current) void persistSettingsRef.current?.(settingsRef.current);
@@ -397,7 +401,7 @@ export function useSettingsData(showSuccess: Toast, showError: Toast) {
   const clearCacheMutation = useMutation({
     mutationFn: () => parseResponse(discoveryClient.clear.$post()),
     onSuccess: async () => {
-      showSuccess("Artwork cache cleared.");
+      showSuccess("Cache cleared.");
       await refreshHealth();
     },
     onError: (err) => {
@@ -409,7 +413,11 @@ export function useSettingsData(showSuccess: Toast, showError: Toast) {
   const { mutate: clearCache } = clearCacheMutation;
 
   const handleClearCache = useCallback(() => {
-    if (!window.confirm("Clear cached artwork? It will reload as needed. Recommendations stay."))
+    if (
+      !window.confirm(
+        "Clear cached artwork and metadata? They reload as needed. Recommendations stay.",
+      )
+    )
       return;
     clearCache();
   }, [clearCache]);

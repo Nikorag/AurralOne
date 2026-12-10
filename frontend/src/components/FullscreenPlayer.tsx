@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { useAudioQueue } from "../contexts/audioQueueContext";
 import { useMediaQuery } from "../hooks/useMediaQuery.ts";
 import { useModalDialog } from "../hooks/useModalDialog.ts";
+import { usePlayerFavorite } from "../hooks/usePlayerFavorite.ts";
 import ArtworkImage from "./ArtworkImage";
 import { LibraryItemMenu } from "./LibraryItemMenu";
 import PlayerDevicesButton from "./PlayerDevicesButton";
@@ -17,6 +18,7 @@ import {
   Ban,
   Columns3,
   Drop,
+  Heart,
   LayoutBottom,
   LayoutRight,
   Minimize,
@@ -169,16 +171,60 @@ function StageArt({ track, className }: { track: PlayerTrack; className: string 
 type StageProps = { track: PlayerTrack; onLeave: () => void };
 
 function StageMeta({ track, onLeave }: StageProps) {
+  const favorite = usePlayerFavorite(track);
   const subtitle = [track.artist, track.album].filter(Boolean).join(" · ");
+  const favoriteLabel = favorite?.active ? "Remove from favorites" : "Add to favorites";
   return (
     <div className="fullscreen-player__meta">
-      <h2 className="fullscreen-player__title">
-        <PlayerOriginLink className="global-player__link" onClick={onLeave}>
-          {track.title}
-        </PlayerOriginLink>
-      </h2>
+      <div className="fullscreen-player__title-row">
+        <h2 className="fullscreen-player__title">
+          <PlayerOriginLink className="global-player__link" onClick={onLeave}>
+            {track.title}
+          </PlayerOriginLink>
+        </h2>
+        {favorite ? (
+          <TooltipButton
+            label={favoriteLabel}
+            tooltipPlacement="top"
+            className={`btn btn-ghost btn-icon fullscreen-player__favorite fullscreen-player__chrome${favorite.active ? " is-active" : ""}`}
+            onClick={() => void favorite.toggle()}
+            disabled={favorite.pending}
+            aria-pressed={favorite.active}
+          >
+            <Heart aria-hidden="true" fill={favorite.active ? "currentColor" : "none"} />
+          </TooltipButton>
+        ) : null}
+      </div>
       {subtitle ? <p className="fullscreen-player__subtitle">{subtitle}</p> : null}
     </div>
+  );
+}
+
+const REPEAT_LABELS = {
+  one: "Repeat one track",
+  all: "Repeat all tracks",
+  off: "Enable repeat",
+} as const;
+
+function StageRepeatButton({
+  repeatMode,
+  onToggle,
+}: {
+  repeatMode: "off" | "one" | "all";
+  onToggle: () => void;
+}) {
+  const RepeatIcon = repeatMode === "one" ? Repeat1 : Repeat;
+  const active = repeatMode !== "off";
+  return (
+    <button
+      type="button"
+      className={`now-playing__control now-playing__control--toggle${active ? " is-active" : ""}`}
+      onClick={onToggle}
+      aria-pressed={active}
+      aria-label={REPEAT_LABELS[repeatMode]}
+    >
+      <RepeatIcon aria-hidden="true" />
+    </button>
   );
 }
 
@@ -197,13 +243,6 @@ function StageControls({ compact = false }: { compact?: boolean }) {
   } = useAudioQueue();
   const playing = isPlaying || isStarting;
   const PlayPauseIcon = playing ? Pause : Play;
-  const RepeatIcon = repeatMode === "one" ? Repeat1 : Repeat;
-  const repeatLabel =
-    repeatMode === "one"
-      ? "Repeat one track"
-      : repeatMode === "all"
-        ? "Repeat all tracks"
-        : "Enable repeat";
   return (
     <div
       className={`now-playing__controls fullscreen-player__controls${compact ? " fullscreen-player__controls--compact" : ""}`}
@@ -244,17 +283,7 @@ function StageControls({ compact = false }: { compact?: boolean }) {
       >
         <SkipForward aria-hidden="true" />
       </button>
-      {compact ? null : (
-        <button
-          type="button"
-          className={`now-playing__control now-playing__control--toggle${repeatMode !== "off" ? " is-active" : ""}`}
-          onClick={toggleRepeat}
-          aria-pressed={repeatMode !== "off"}
-          aria-label={repeatLabel}
-        >
-          <RepeatIcon aria-hidden="true" />
-        </button>
-      )}
+      {compact ? null : <StageRepeatButton repeatMode={repeatMode} onToggle={toggleRepeat} />}
     </div>
   );
 }
@@ -266,9 +295,14 @@ function CurrentLyric({ track }: { track: PlayerTrack }) {
   const next = lines[active + 1]?.value;
   return (
     <div className="fullscreen-player__lyric">
-      <p key={active} className="fullscreen-player__lyric-now">
-        {line.value || "♪"}
-      </p>
+      <div key={active} className="fullscreen-player__lyric-group">
+        <p className="fullscreen-player__lyric-now">{line.value || "♪"}</p>
+        {line.secondary.map((sub, index) => (
+          <p key={index} className="fullscreen-player__lyric-sub">
+            {sub}
+          </p>
+        ))}
+      </div>
       {next ? <p className="fullscreen-player__lyric-next">{next}</p> : null}
     </div>
   );
@@ -345,6 +379,20 @@ function SplitStage({ track, onLeave }: StageProps) {
       </div>
     </div>
   );
+}
+
+function FullscreenStageView({
+  view,
+  track,
+  onLeave,
+}: {
+  view: "minimal" | "tabbed" | "split";
+  track: PlayerTrack;
+  onLeave: () => void;
+}) {
+  if (view === "minimal") return <MinimalStage track={track} onLeave={onLeave} />;
+  if (view === "tabbed") return <TabbedStage track={track} onLeave={onLeave} />;
+  return <SplitStage track={track} onLeave={onLeave} />;
 }
 
 export default function FullscreenPlayer({
@@ -426,13 +474,7 @@ export default function FullscreenPlayer({
           <Minimize aria-hidden="true" />
         </TooltipButton>
       </div>
-      {view === "minimal" ? (
-        <MinimalStage track={track} onLeave={onClose} />
-      ) : view === "tabbed" ? (
-        <TabbedStage track={track} onLeave={onClose} />
-      ) : (
-        <SplitStage track={track} onLeave={onClose} />
-      )}
+      <FullscreenStageView view={view} track={track} onLeave={onClose} />
     </div>,
     document.body,
   );

@@ -5,7 +5,6 @@ import fs from "fs/promises";
 import os from "os";
 import path from "path";
 import { getNewsSettings, getTicketmasterApiKey } from "../services/apiClients/index.ts";
-import { getMetadataProviderHealthSnapshot } from "../services/providers/metadataProvider.ts";
 import { API_CONTRACT } from "../config/apiContract.ts";
 import { APP_VERSION } from "../config/constants.ts";
 import { wrappedSeason } from "../../lib/wrapped.ts";
@@ -20,7 +19,7 @@ import {
 import { getOidcBootstrapInfo } from "../services/oidcAuth.ts";
 import { pendingLidarrConversion } from "../services/lidarrConversionReport.ts";
 import { isGoogleLoginEnabled } from "../services/googleAuth.ts";
-import { getDiscoveryCache } from "../services/discovery/index.ts";
+import { isDirectHubSignInEnabled } from "../services/hubSignIn.ts";
 import { getDiscoveryStatus } from "../services/discovery/userDiscovery.ts";
 import { getCachedArtistCount } from "../services/libraryManager.ts";
 import { logger } from "../services/logger.ts";
@@ -29,17 +28,15 @@ import { getFilesystemBrowseRoots } from "../services/downloadFolderConfig.ts";
 import { dbOps } from "../db/helpers/index.ts";
 import { db } from "../config/db-sqlite.ts";
 import { resolveAurralDataDir, resolveAurralDbPath } from "../config/data-dir.ts";
-import { websocketService } from "../services/websocketService.ts";
 import { noCache } from "../middleware/cacheHeaders.ts";
-import { requireAuth } from "../middleware/guards.ts";
 import type { CredentialRequest } from "../services/auth.ts";
 import type { AppEnv } from "../middleware/requestUser.ts";
 import { requestCredentials } from "./shared/requestCredentials.ts";
 import { getImageProxyCacheSizeBytes } from "../services/imageProxyService.ts";
 import { prowlarrClient } from "../services/prowlarrClient.ts";
 import { getDownloadClient } from "../services/download/downloadClientSettings.ts";
-import { getMatcherStatus } from "../services/trackMatching/index.ts";
 import { asAppError } from "../../lib/errors.ts";
+import { getActiveConnectInstanceId } from "../services/connect/connectStore.ts";
 import { isRunningInDocker } from "../services/runtimeInfo.ts";
 
 const STARTED_AT = Date.now();
@@ -66,6 +63,23 @@ async function resolveExistingFilesystemPath(targetPath: string) {
   }
 }
 
+async function readFilesystemSpace(statTarget: string) {
+  const stats = await fs.statfs(statTarget);
+  const blockSize = Number(stats.bsize || stats.frsize || 0);
+  const availableBlocks = Number(stats.bavail || stats.bfree || 0);
+  const totalBlocks = Number(stats.blocks || 0);
+  if (!Number.isFinite(blockSize) || blockSize <= 0 || totalBlocks <= 0) {
+    throw new Error("Filesystem did not report usable block counts");
+  }
+  const freeBytes = availableBlocks * blockSize;
+  const totalBytes = totalBlocks * blockSize;
+  const usedPercent = Math.min(
+    100,
+    Math.max(0, Math.round(((totalBytes - freeBytes) / totalBytes) * 100)),
+  );
+  return { freeBytes, totalBytes, usedPercent };
+}
+
 async function getDiskSpaceEntry(location: string, role: string | null = null) {
   const displayLocation = String(location || "").trim();
   if (!displayLocation) return null;
@@ -80,27 +94,8 @@ async function getDiskSpaceEntry(location: string, role: string | null = null) {
   }
 
   try {
-    const stats = await fs.statfs(statTarget);
-    const blockSize = Number(stats.bsize || stats.frsize || 0);
-    const availableBlocks = Number(stats.bavail ?? stats.bfree ?? 0);
-    const totalBlocks = Number(stats.blocks || 0);
-    if (!Number.isFinite(blockSize) || blockSize <= 0 || totalBlocks <= 0) {
-      throw new Error("Filesystem did not report usable block counts");
-    }
-    const freeBytes = availableBlocks * blockSize;
-    const totalBytes = totalBlocks * blockSize;
-    return {
-      location: displayLocation,
-      role,
-      statTarget,
-      available: true,
-      freeBytes,
-      totalBytes,
-      usedPercent: Math.min(
-        100,
-        Math.max(0, Math.round(((totalBytes - freeBytes) / totalBytes) * 100)),
-      ),
-    };
+    const space = await readFilesystemSpace(statTarget);
+    return { location: displayLocation, role, statTarget, available: true, ...space };
   } catch (error) {
     const failure = asAppError(error);
     return {
@@ -129,10 +124,11 @@ async function buildDiskSpacePayload(settings: AppSettings) {
 async function computeDiskSpacePayload(settings: AppSettings) {
   const dataDir = resolveAurralDataDir();
   const dbPath = resolveAurralDbPath();
+  const realDbPath = await fs.realpath(dbPath).catch(() => dbPath);
   const downloadRoot = resolveDownloadRoot();
   const candidates = [
     { location: dataDir, role: "App data" },
-    { location: path.dirname(dbPath), role: "Database" },
+    { location: path.dirname(realDbPath), role: "Database" },
     { location: downloadRoot, role: "Downloads" },
     ...getFilesystemBrowseRoots().map((location) => ({
       location,
@@ -218,16 +214,8 @@ async function buildSystemPayload(settings: AppSettings) {
 type HealthResponse = BootstrapPayload & {
   library?: { artistCount: number; lastScan: null };
   discovery?: ReturnType<typeof getDiscoveryStatus> & {
-    recommendationsCount: number;
-    globalTopCount: number;
     artworkLinkCount: number;
     nativeImageCacheSizeBytes: number;
-    cachedImagesCount: number;
-    cachedImagesSizeBytes: number;
-  };
-  websocket?: {
-    clients: number;
-    channels: ReturnType<typeof websocketService.getStats>["channels"];
   };
   system?: Awaited<ReturnType<typeof buildSystemPayload>>;
 };
@@ -237,17 +225,14 @@ type BootstrapPayload = {
   timestamp: string;
   appVersion: string;
   api: typeof API_CONTRACT;
-  matcher: {
-    available: boolean;
-    checked: boolean;
-    policyVersion: string | null;
-    error: { code: string } | null;
-  };
+  connectInstanceId?: string;
   authRequired: boolean;
   proxyAuthEnabled: boolean;
   oidcEnabled: boolean;
   oidcLogoutUrl: string | null;
+  oidcOnly: boolean;
   googleLoginEnabled: boolean;
+  hubSignInEnabled?: boolean;
   ssoOnly: boolean;
   onboardingRequired: boolean;
   dateTimeFormat: string;
@@ -261,12 +246,10 @@ type BootstrapPayload = {
   wrapped?: { year: number; preview: boolean };
   lidarrConversion?: NonNullable<ReturnType<typeof pendingLidarrConversion>>;
   newsConfigured?: boolean;
-  musicbrainzConfigured?: boolean;
   metadataConfigured?: boolean;
   prowlarrConfigured?: boolean;
   ytdlpConfigured?: boolean;
   deemixConfigured?: boolean;
-  metadataProviders?: ReturnType<typeof getMetadataProviderHealthSnapshot>;
   localNetworkBypass?: {
     enabled: boolean;
     eligible: boolean;
@@ -275,17 +258,25 @@ type BootstrapPayload = {
   };
 };
 
-function serializeBootstrapMatcherStatus(
-  status: BootstrapPayload["matcher"],
-  authenticated: boolean,
+function applySignedInBootstrap(
+  payload: BootstrapPayload,
+  currentUser: NonNullable<ReturnType<typeof resolveRequestUser>>,
+  settings: ReturnType<typeof dbOps.getSettings>,
 ) {
-  if (authenticated) return status;
-  return {
-    available: Boolean(status.available),
-    checked: Boolean(status.checked),
-    policyVersion: status.policyVersion || null,
-    error: status.error ? { code: status.error.code || "matcher_error" } : null,
+  payload.user = {
+    id: currentUser.id,
+    username: currentUser.username,
+    role: currentUser.role,
+    permissions: currentUser.permissions,
   };
+  payload.authUser = currentUser.username;
+  const wrapped = currentUser.id > 0 ? wrappedSeason(APP_VERSION) : null;
+  if (wrapped) payload.wrapped = { year: wrapped.year, preview: wrapped.preview };
+  const lidarrConversion = currentUser.role === "admin" ? pendingLidarrConversion() : null;
+  if (lidarrConversion) payload.lidarrConversion = lidarrConversion;
+  payload.rootFolderConfigured = Boolean(resolveDownloadRoot());
+  payload.ticketmasterConfigured = !!getTicketmasterApiKey();
+  payload.inboxEnabled = Object.values(settings.inbox).some(Boolean);
 }
 
 function buildBootstrapPayload(req: CredentialRequest) {
@@ -301,6 +292,7 @@ function buildBootstrapPayload(req: CredentialRequest) {
     proxyAuthEnabled: isProxyAuthEnabled(),
     oidcEnabled: oidcInfo.oidcEnabled,
     oidcLogoutUrl: oidcInfo.oidcLogoutUrl,
+    oidcOnly: oidcInfo.oidcOnly,
     googleLoginEnabled: isGoogleLoginEnabled(),
     ssoOnly: true,
     onboardingRequired: !onboardingDone,
@@ -308,42 +300,31 @@ function buildBootstrapPayload(req: CredentialRequest) {
     timestamp: new Date().toISOString(),
     appVersion: APP_VERSION,
     api: API_CONTRACT,
-    matcher: serializeBootstrapMatcherStatus(getMatcherStatus(), Boolean(currentUser)),
   };
+  const connectInstanceId = getActiveConnectInstanceId();
+  if (connectInstanceId) payload.connectInstanceId = connectInstanceId;
 
-  if (currentUser) {
-    payload.user = {
-      id: currentUser.id,
-      username: currentUser.username,
-      role: currentUser.role,
-      permissions: currentUser.permissions,
-    };
-    payload.authUser = currentUser.username;
-    const wrapped = currentUser.id > 0 ? wrappedSeason(APP_VERSION) : null;
-    if (wrapped) payload.wrapped = { year: wrapped.year, preview: wrapped.preview };
-    const lidarrConversion = currentUser.role === "admin" ? pendingLidarrConversion() : null;
-    if (lidarrConversion) payload.lidarrConversion = lidarrConversion;
-    payload.rootFolderConfigured = Boolean(resolveDownloadRoot());
-    payload.ticketmasterConfigured = !!getTicketmasterApiKey();
-    payload.inboxEnabled = Object.values(settings.inbox).some(Boolean);
-    const newsSettings = getNewsSettings();
-    payload.newsConfigured =
-      newsSettings.enabled &&
-      newsSettings.feeds.some(
-        (feed) =>
-          feed.enabled && (feed.group === "custom" || newsSettings.groups[feed.group] !== false),
-      );
-    payload.musicbrainzConfigured = !!settings.integrations?.metadata?.baseUrl;
-    payload.metadataConfigured = !!settings.integrations?.metadata?.baseUrl;
-    payload.prowlarrConfigured = prowlarrClient.isConfigured();
-    payload.ytdlpConfigured = getDownloadClient("ytdlp").isConfigured();
-    payload.deemixConfigured = getDownloadClient("deemix").isConfigured();
-    payload.metadataProviders = getMetadataProviderHealthSnapshot();
-    payload.localNetworkBypass = getLocalNetworkBypassStatus(req);
-    payload.proxyLogoutUrl = process.env.AUTH_PROXY_LOGOUT_URL || null;
-    const proxySession = issueProxySession(req);
-    if (proxySession) payload.token = proxySession.token;
+  if (!currentUser) {
+    payload.hubSignInEnabled = !req.viaConnect && isDirectHubSignInEnabled();
+    return payload;
   }
+
+  applySignedInBootstrap(payload, currentUser, settings);
+  const newsSettings = getNewsSettings();
+  payload.newsConfigured =
+    newsSettings.enabled &&
+    newsSettings.feeds.some(
+      (feed) =>
+        feed.enabled && (feed.group === "custom" || newsSettings.groups[feed.group] !== false),
+    );
+  payload.metadataConfigured = !!settings.integrations.metadata?.baseUrl;
+  payload.prowlarrConfigured = prowlarrClient.isConfigured();
+  payload.ytdlpConfigured = getDownloadClient("ytdlp").isConfigured();
+  payload.deemixConfigured = getDownloadClient("deemix").isConfigured();
+  payload.localNetworkBypass = getLocalNetworkBypassStatus(req);
+  payload.proxyLogoutUrl = process.env.AUTH_PROXY_LOGOUT_URL || null;
+  const proxySession = issueProxySession(req);
+  if (proxySession) payload.token = proxySession.token;
 
   return payload;
 }
@@ -374,8 +355,6 @@ export default new Hono<AppEnv>()
       const currentUser = resolveRequestUser(credentials);
       const payload: HealthResponse = buildBootstrapPayload(credentials);
       if (currentUser) {
-        const discoveryCache = getDiscoveryCache();
-        const wsStats = websocketService.getStats();
         const artistCount = getCachedArtistCount();
         payload.library = {
           artistCount: typeof artistCount === "number" ? artistCount : 0,
@@ -385,16 +364,8 @@ export default new Hono<AppEnv>()
         const nativeImageCacheSizeBytes = await getImageProxyCacheSizeBytes();
         payload.discovery = {
           ...getDiscoveryStatus(currentUser.id),
-          recommendationsCount: discoveryCache?.recommendations?.length || 0,
-          globalTopCount: discoveryCache?.globalTop?.length || 0,
           artworkLinkCount,
           nativeImageCacheSizeBytes,
-          cachedImagesCount: artworkLinkCount,
-          cachedImagesSizeBytes: nativeImageCacheSizeBytes,
-        };
-        payload.websocket = {
-          clients: wsStats.totalClients,
-          channels: wsStats.channels,
         };
         payload.system = await buildSystemPayload(settings);
       }
@@ -403,12 +374,5 @@ export default new Hono<AppEnv>()
       const failure = asAppError(error);
       logger.error("health", "Health check error:", { message: failure?.message });
       return c.json({ error: "Internal server error" }, 500);
-    }
-  })
-  .get("/ws", requireAuth, noCache, (c) => {
-    try {
-      return c.json(websocketService.getStats(), 200);
-    } catch {
-      return c.json({ error: "Failed to get WebSocket stats" }, 500);
     }
   });

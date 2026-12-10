@@ -18,10 +18,19 @@ import { syncSchedules } from "./services/jobs/schedules.ts";
 import { initializeAppRuntime } from "./services/appRuntime.ts";
 import { registerShutdownHandler, shutdownJobWorkers } from "./services/jobs/worker.ts";
 import { stopConnect, syncConnect } from "./services/connect/connectClient.ts";
+import { stopManagedSlskd, syncManagedSlskd } from "./services/managedSlskd.ts";
 import { stopShareListener, syncShareListener } from "./services/shareLinks/shareListener.ts";
+import { loungeService } from "./services/loungeService.ts";
 import { stopAllPlugins } from "./services/plugins/pluginHost.ts";
 import { refreshInstalledPlugins } from "./services/plugins/pluginService.ts";
 import { asAppError } from "../lib/errors.ts";
+import { SERVER_EXIT_CODE_DATA_DIR_OWNED } from "../lib/desktop.ts";
+import { ensureDataDir } from "./config/data-dir.ts";
+import {
+  acquireServerOwnership,
+  ServerAlreadyRunningError,
+  type ServerOwnershipHandle,
+} from "./config/serverOwnership.ts";
 import { startMainLogging } from "./services/logs.ts";
 import { movePlaylistFiles } from "./services/playlistFilesystemMigration.ts";
 
@@ -43,6 +52,17 @@ try {
   process.exit(1);
 }
 
+let serverOwnership: ServerOwnershipHandle;
+try {
+  serverOwnership = acquireServerOwnership(ensureDataDir(), { port: Number(PORT) });
+} catch (error) {
+  if (error instanceof ServerAlreadyRunningError) {
+    logger.error("system", error.message);
+    process.exit(SERVER_EXIT_CODE_DATA_DIR_OWNED);
+  }
+  throw error;
+}
+
 if (isProxyAuthEnabled() && !process.env.AUTH_PROXY_TRUSTED_IPS) {
   logger.warn(
     "system",
@@ -59,6 +79,13 @@ if (resolveOidcConfig().enabled && !isOidcEnabled()) {
   );
 }
 
+if (process.env.OIDC_ONLY === "true" && !isOidcEnabled()) {
+  logger.warn(
+    "system",
+    "OIDC_ONLY is on but OIDC is not fully configured, so password sign-in stays on.",
+  );
+}
+
 const httpServer = createServer(getRequestListener(app.fetch, { overrideGlobalObjects: false }));
 websocketService.initialize(httpServer);
 
@@ -66,23 +93,25 @@ const stopPlaylistStatusBroadcasts = startPlaylistStatusBroadcasts();
 
 let shuttingDown = false;
 
-const gracefulShutdown = async (signal: NodeJS.Signals) => {
+const gracefulShutdown = async (signal: NodeJS.Signals | "disconnect") => {
   if (shuttingDown) return;
   shuttingDown = true;
   logger.info("system", `Received ${signal}, shutting down...`);
   stopPlaylistStatusBroadcasts();
   stopAllPlugins();
-  await shutdownJobWorkers({ timeoutMs: 5000 });
+  loungeService.clear();
+  await Promise.all([shutdownJobWorkers({ timeoutMs: 5000 }), stopManagedSlskd()]);
   await stopConnect();
   await stopShareListener();
   await new Promise<void>((resolve) => {
     httpServer.close(() => resolve());
   });
+  serverOwnership.release();
   process.exit(0);
 };
 
 registerShutdownHandler(async () => {
-  websocketService.close?.();
+  websocketService.close();
 });
 
 process.once("SIGTERM", () => {
@@ -90,6 +119,9 @@ process.once("SIGTERM", () => {
 });
 process.once("SIGINT", () => {
   void gracefulShutdown("SIGINT");
+});
+process.once("disconnect", () => {
+  void gracefulShutdown("disconnect");
 });
 
 try {
@@ -101,13 +133,15 @@ try {
   });
 }
 
-httpServer.listen(PORT, async () => {
+httpServer.listen({ port: Number(PORT), host: process.env.AURRAL_HOST || undefined }, async () => {
+  process.send?.({ type: "aurral:ready" });
   logger.info("system", `Server running on port ${PORT}`);
   warnAboutConfigDeprecations();
   syncSchedules();
   initializeAppRuntime();
   void syncConnect();
   void syncShareListener();
+  void syncManagedSlskd();
   refreshInstalledPlugins().catch((error) =>
     logger.warn("system", "Couldn't read the plugins folder", {
       message: asAppError(error)?.message,

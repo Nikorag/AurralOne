@@ -209,8 +209,10 @@ const SYSTEM_TASKS = {
   "qbittorrent-cleanup": {
     queue: "maintenance",
     label: "qBittorrent cleanup",
-    description: "Removes imported torrents once qBittorrent stops seeding them.",
+    description:
+      "Removes imported torrents once qBittorrent stops seeding them, and old Aurral tags.",
     schedule: { everyMs: HOUR },
+    startup: { delayMs: 30_000, priority: -5 },
     async run() {
       const { removeSeededTorrents } = await import("../qbittorrentSource.ts");
       await removeSeededTorrents();
@@ -260,13 +262,11 @@ const SYSTEM_TASKS = {
     schedule: { everyMs: HOUR, priority: -10 },
     async run(payload) {
       const { runQualityUpgradeCheck } = await import("../qualityProfileService.ts");
-      await runQualityUpgradeCheck({
+      return runQualityUpgradeCheck({
         force: payload.force === true,
-        playlistIds:
-          typeof payload.playlistId === "string" && payload.playlistId
-            ? [payload.playlistId]
-            : null,
-        limit: typeof payload.limit === "number" ? payload.limit : undefined,
+        playlistIds: stringList(payload.playlistIds),
+        limit:
+          typeof payload.limit === "number" || payload.limit === null ? payload.limit : undefined,
       });
     },
   },
@@ -330,6 +330,34 @@ const SYSTEM_TASKS = {
       await checkPluginUpdates();
     },
   },
+  "ytdlp-update": {
+    queue: "maintenance",
+    label: "yt-dlp update",
+    description: "Downloads a newer yt-dlp when one is released.",
+    schedule: { everyMs: 6 * HOUR },
+    startup: { delayMs: 20_000, priority: -5 },
+    async run() {
+      const { getDownloadClient } = await import("../download/downloadClientSettings.ts");
+      if (!getDownloadClient("ytdlp").isEnabled()) return;
+      const { updateYtdlp } = await import("../ytdlpUpdate.ts");
+      await updateYtdlp();
+    },
+  },
+  "managed-slskd-update-check": {
+    queue: "maintenance",
+    label: "slskd update check",
+    description: "Checks GitHub for a newer managed slskd release.",
+    schedule: { everyMs: 12 * HOUR },
+    startup: { delayMs: 30_000, priority: -5 },
+    async run() {
+      const { dbOps } = await import("../../db/helpers/index.ts");
+      if (dbOps.getSettings().integrations.slskd?.mode !== "managed") return;
+      const { checkManagedSlskdUpdate, isManagedSlskdInstalled, isManagedSlskdSupported } =
+        await import("../managedSlskd.ts");
+      if (!isManagedSlskdSupported() || !isManagedSlskdInstalled()) return;
+      await checkManagedSlskdUpdate();
+    },
+  },
   "plugin-schedules": {
     queue: "maintenance",
     schedule: { everyMs: 15 * MINUTE },
@@ -383,6 +411,16 @@ const SYSTEM_TASKS = {
     async run() {
       const { shareAllTopPlays } = await import("../hubFriends.ts");
       await shareAllTopPlays();
+    },
+  },
+  "friend-library-sync": {
+    queue: "system",
+    label: "Friend libraries sync",
+    description: "Refreshes connected friend libraries and hides offline servers from the Library.",
+    schedule: { everyMs: 5 * MINUTE },
+    async run() {
+      const { syncAllFriendLibraries } = await import("../friendLibraries/friendLibraryService.ts");
+      await syncAllFriendLibraries();
     },
   },
   "aurral-monitoring-reconcile": {

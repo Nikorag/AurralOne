@@ -1,3 +1,4 @@
+import { MEDIA_WORKER_GROUP, WORKER_GROUP } from "./jobs/groups.ts";
 import {
   configureQueueWake,
   getNextWorkAt,
@@ -15,6 +16,8 @@ import { enqueueStartupTasks } from "./jobs/startup.ts";
 import { getWorkerStatuses, isShuttingDown, registerShutdownHandler } from "./jobs/worker.ts";
 import { createBackgroundProcessSupervisor } from "./backgroundProcessSupervisor.ts";
 import { configureDownloadOwnerClient } from "./downloadJobs/downloadOwnerClient.ts";
+import { configureMediaWorkerClient } from "./mediaWorkerClient.ts";
+import { createMediaWorkerRelay } from "./mediaWorkerRelay.ts";
 import type { WorkerMessage } from "./backgroundProcessSupervisor.ts";
 import { writeLogEntry, type RuntimeLogger } from "./logger.ts";
 import { asAppError } from "../../lib/errors.ts";
@@ -46,7 +49,7 @@ function scheduleGroupWake(at: number | null) {
     wakeQueuedBackgroundWork,
     Math.min(MAX_TIMER_MS, Math.max(0, at - Date.now()) + 5),
   );
-  groupWakeTimer.unref?.();
+  groupWakeTimer.unref();
 }
 
 export function wakeQueuedBackgroundWork() {
@@ -98,11 +101,12 @@ registerShutdownHandler(() => {
   groupWorkersStarted = false;
   scheduleGroupWake(null);
   stopLibraryFileWatcher?.();
+  configureMediaWorkerClient(null);
   return backgroundProcessSupervisor?.stop();
 });
 
 export async function forwardWorkerBroadcast(message: WorkerMessage) {
-  if (message?.type !== "websocket-broadcast" || typeof message.channel !== "string") return;
+  if (message.type !== "websocket-broadcast" || typeof message.channel !== "string") return;
   const { websocketService } = await import("./websocketService.ts");
   const userId = message.userId ?? null;
   if (message.channel === "discovery" && userId != null) {
@@ -122,9 +126,12 @@ export async function forwardWorkerBroadcast(message: WorkerMessage) {
       );
     }
   }
-  if (message.channel === "library" && message.data?.type === "library_scan_completed") {
+  if (message.channel === "library" && message.data.type === "library_scan_completed") {
     const { invalidateLibraryQueryCache } = await import("./libraryQueryService.ts");
     invalidateLibraryQueryCache({ persistedGenres: false });
+    void import("./managedSlskd.ts")
+      .then(({ scheduleManagedSlskdShareRescan }) => scheduleManagedSlskdShareRescan())
+      .catch(() => undefined);
   }
   websocketService.broadcast(message.channel, message.data, { userId });
 }
@@ -134,16 +141,73 @@ function findGroupsWithWork(now: number, logger: RuntimeLogger) {
   try {
     runDueSchedules(now);
   } catch (error) {
-    logger.warn?.(
-      "[AppRuntime] Could not run scheduled tasks:",
-      asAppError(error)?.message || error,
-    );
+    logger.warn("[AppRuntime] Could not run scheduled tasks:", asAppError(error)?.message || error);
   }
   if (now - lastPrunedAt >= PRUNE_INTERVAL_MS) {
     lastPrunedAt = now;
     pruneFinishedJobs(now - JOB_HISTORY_MS);
   }
   return listGroupsWithWork(now);
+}
+
+const PLAYLIST_CACHE_QUEUES = new Set([
+  "download-pipeline",
+  "playlist-operation",
+  "flow-run",
+  "playback",
+  "library-files",
+  "system-task",
+  "playlist-mbid-enrichment",
+]);
+
+function handleCacheOrMaintenanceWorkerMessage(message: WorkerMessage, logger: RuntimeLogger) {
+  if (message.type === "sync-share-listener") {
+    void import("./shareLinks/shareListener.ts")
+      .then(({ syncShareListener }) => syncShareListener())
+      .catch((error) => {
+        logger.warn(
+          "[AppRuntime] Could not sync share listener:",
+          asAppError(error)?.message || error,
+        );
+      });
+    return true;
+  }
+  if (message.type === "rescan-managed-slskd-shares") {
+    void import("./managedSlskd.ts")
+      .then(({ scheduleManagedSlskdShareRescan }) => scheduleManagedSlskdShareRescan())
+      .catch(() => undefined);
+    return true;
+  }
+  if (
+    (message.type === "cache-invalidate" && message.cache === "playlists") ||
+    (message.type === "job-finished" && PLAYLIST_CACHE_QUEUES.has(message.queue))
+  ) {
+    void import("./playlists/flowPlaylistConfig.ts")
+      .then(({ invalidateFlowPlaylistConfigCache }) => {
+        invalidateFlowPlaylistConfigCache();
+      })
+      .catch((error) => {
+        logger.warn(
+          "[AppRuntime] Could not refresh flow cache:",
+          asAppError(error)?.message || error,
+        );
+      });
+    return true;
+  }
+  if (message.type === "cache-invalidate" && message.cache === "news") {
+    void import("./newsService.ts")
+      .then(({ invalidateNewsResponseCache }) => {
+        invalidateNewsResponseCache();
+      })
+      .catch((error) => {
+        logger.warn(
+          "[AppRuntime] Could not refresh news cache:",
+          asAppError(error)?.message || error,
+        );
+      });
+    return true;
+  }
+  return false;
 }
 
 export function startBackgroundWorkers({ logger = console }: { logger?: RuntimeLogger } = {}) {
@@ -154,96 +218,63 @@ export function startBackgroundWorkers({ logger = console }: { logger?: RuntimeL
   import("./aurralHistoryRequests.ts")
     .then(({ syncProcessingActivityHistory }) => syncProcessingActivityHistory())
     .catch((error) => {
-      logger.warn?.(
+      logger.warn(
         "[AppRuntime] Failed to reconcile stuck activity history on startup:",
         asAppError(error)?.message || error,
       );
     });
-  backgroundProcessSupervisor = createBackgroundProcessSupervisor({
+  let supervisor: ReturnType<typeof createBackgroundProcessSupervisor> | null = null;
+  const requireSupervisor = () => {
+    if (!supervisor) throw new Error("Background process supervisor is not initialized");
+    return supervisor;
+  };
+  const mediaRelay = createMediaWorkerRelay((method, args, options) =>
+    requireSupervisor().request(MEDIA_WORKER_GROUP, method, args, options),
+  );
+  const createdSupervisor = createBackgroundProcessSupervisor({
     logger,
     getNextWorkAt,
     jobTimeoutsMs: Object.fromEntries(listQueues().map((queue) => [queue.name, queue.timeoutMs])),
     findGroupsWithWork: (now) => findGroupsWithWork(now, logger),
     onMessage(message, _group, child) {
-      if (message?.type === "log") {
+      if (message.type === "log") {
         writeLogEntry(message.entry);
         return;
       }
-      if (message?.type === "queue-wake") {
+      if (message.type === "queue-wake") {
         const group = getQueue(message.queue)?.group;
-        if (group) backgroundProcessSupervisor!.wake(group);
+        if (group) createdSupervisor.wake(group);
         return;
       }
-      if (message?.type === "download-owner-client-request") {
-        void backgroundProcessSupervisor!
-          .request("downloads", message.method, message.args, {
-            timeoutMs: Math.min(30 * 60 * 1000, Number(message.timeoutMs) || 30000),
-          })
-          .then((result) => {
-            if (child.connected)
-              child.send({
-                type: "download-owner-client-response",
-                requestId: message.requestId,
-                result,
-              });
-          })
-          .catch((error) => {
-            if (child.connected)
-              child.send({
-                type: "download-owner-client-response",
-                requestId: message.requestId,
-                error: asAppError(error)?.message || String(error),
-              });
-          });
-        return;
-      }
-      if (message?.type === "cache-invalidate" && message.cache === "playlists") {
-        void import("./playlists/flowPlaylistConfig.ts")
-          .then(({ invalidateFlowPlaylistConfigCache }) => {
-            invalidateFlowPlaylistConfigCache();
-          })
-          .catch((error) => {
-            logger.warn?.(
-              "[AppRuntime] Could not refresh flow cache:",
-              asAppError(error)?.message || error,
-            );
-          });
-        return;
-      }
-      if (message?.type === "job-finished" && _group === "downloads") {
-        void import("./playlists/flowPlaylistConfig.ts").then(
-          ({ invalidateFlowPlaylistConfigCache }) => {
-            invalidateFlowPlaylistConfigCache();
-          },
+      if (message.type === "download-owner-client-request") {
+        void mediaRelay.relayWorkerClientRequest(message, child, (method, args, options) =>
+          createdSupervisor.request(WORKER_GROUP, method, args, options),
         );
         return;
       }
-      if (message?.type === "cache-invalidate" && message.cache === "news") {
-        void import("./newsService.ts")
-          .then(({ invalidateNewsResponseCache }) => {
-            invalidateNewsResponseCache();
-          })
-          .catch((error) => {
-            logger.warn?.(
-              "[AppRuntime] Could not refresh news cache:",
-              asAppError(error)?.message || error,
-            );
-          });
+      if (
+        message.type === "download-owner-response" &&
+        "errorRetryUntil" in message &&
+        typeof message.errorRetryUntil === "number"
+      ) {
+        mediaRelay.noteYoutubeRateLimit(message.errorRetryUntil);
         return;
       }
+      if (handleCacheOrMaintenanceWorkerMessage(message, logger)) return;
       void forwardWorkerBroadcast(message).catch((error) => {
-        logger.warn?.(
+        logger.warn(
           "[AppRuntime] Failed to forward worker update:",
           asAppError(error)?.message || error,
         );
       });
     },
     onExit(group, _code, _signal, _pid, reason, retired) {
-      if (group === "downloads" && !retired) {
-        backgroundProcessSupervisor!
-          .request("downloads", "startIfPending", [], { timeoutMs: 5 * 60_000 })
+      if (group === MEDIA_WORKER_GROUP) return;
+      if (group === WORKER_GROUP && !retired) {
+        createdSupervisor
+          .request(WORKER_GROUP, "startIfPending", [], { timeoutMs: 5 * 60_000 })
           .catch((error) => {
-            logger.warn?.(
+            logger.warn(
               "[AppRuntime] Could not resume downloads after the worker exited:",
               asAppError(error)?.message || error,
             );
@@ -251,20 +282,20 @@ export function startBackgroundWorkers({ logger = console }: { logger?: RuntimeL
       }
       const recovery = recoverAbandonedJobs(reason || "Background worker process exited", group)
         .then(async () => {
-          if (group !== "downloads") return;
+          if (group !== WORKER_GROUP) return;
           const { downloadTracker } = await import("./downloadJobs/downloadTracker.ts");
           downloadTracker.resetDownloadingToPending();
         })
         .catch((error) => {
-          logger.warn?.(
+          logger.warn(
             `[AppRuntime] Could not recover ${group} jobs:`,
             asAppError(error)?.message || error,
           );
         });
-      if (retired || group !== "discovery-refresh") return recovery;
+      if (retired || group !== WORKER_GROUP) return recovery;
       void import("./discovery/persistence.ts")
         .then(({ markInterruptedDiscoveryRefresh }) => {
-          markInterruptedDiscoveryRefresh("Discovery refresh stopped unexpectedly");
+          if (!markInterruptedDiscoveryRefresh("Discovery refresh stopped unexpectedly")) return;
           return forwardWorkerBroadcast({
             type: "websocket-broadcast",
             channel: "discovery",
@@ -277,7 +308,7 @@ export function startBackgroundWorkers({ logger = console }: { logger?: RuntimeL
           });
         })
         .catch((error) => {
-          logger.warn?.(
+          logger.warn(
             "[AppRuntime] Failed to report discovery restart:",
             asAppError(error)?.message || error,
           );
@@ -285,18 +316,21 @@ export function startBackgroundWorkers({ logger = console }: { logger?: RuntimeL
       return recovery;
     },
   });
+  supervisor = createdSupervisor;
+  backgroundProcessSupervisor = createdSupervisor;
   configureDownloadOwnerClient({
     request: (method, args, options) =>
-      backgroundProcessSupervisor!.request("downloads", method, args, options),
-    getStatus: () => backgroundProcessSupervisor!.getDownloadOwnerStatus(),
+      createdSupervisor.request(WORKER_GROUP, method, args, options),
+    getStatus: () => createdSupervisor.getDownloadOwnerStatus(),
   });
+  configureMediaWorkerClient((method, args, options) => mediaRelay.request(method, args, options));
   configureQueueWake((name) => {
     const group = getQueue(name)?.group;
     if (group && !isShuttingDown()) backgroundProcessSupervisor?.wake(group);
   });
   void recoverAbandonedJobs("Aurral restarted")
     .catch((error) => {
-      logger.warn?.(
+      logger.warn(
         "[AppRuntime] Could not recover jobs from before the restart:",
         asAppError(error)?.message || error,
       );
@@ -313,7 +347,7 @@ export function startBackgroundWorkers({ logger = console }: { logger?: RuntimeL
       return module.startLibraryFileWatcher({ logger });
     })
     .catch((error) => {
-      logger.warn?.(
+      logger.warn(
         "[AppRuntime] Failed to start library file watcher:",
         asAppError(error)?.message || error,
       );

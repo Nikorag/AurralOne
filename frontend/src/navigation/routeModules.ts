@@ -1,12 +1,34 @@
-const trackLoad = <T>(load: () => Promise<T>) => {
+export type TrackedModule<T> = (() => Promise<T>) & {
+  isLoaded: () => boolean;
+  getResolved: () => T | null;
+};
+
+const trackLoad = <T>(load: () => Promise<T>): TrackedModule<T> => {
   let loaded = false;
-  const importModule = () =>
-    load().then((module) => {
-      loaded = true;
-      return module;
-    });
-  importModule.isLoaded = () => loaded;
-  return importModule;
+  let resolved: T | null = null;
+  let inflight: Promise<T> | null = null;
+  return Object.assign(
+    () => {
+      if (resolved) return Promise.resolve(resolved);
+      if (!inflight) {
+        inflight = load()
+          .then((module) => {
+            loaded = true;
+            resolved = module;
+            return module;
+          })
+          .catch((error) => {
+            inflight = null;
+            throw error;
+          });
+      }
+      return inflight;
+    },
+    {
+      isLoaded: () => loaded,
+      getResolved: () => resolved,
+    },
+  );
 };
 
 export const routeModules = {
@@ -20,6 +42,7 @@ export const routeModules = {
   artist: trackLoad(() => import("../pages/ArtistDetails/ArtistDetailsPage")),
   artistReleases: trackLoad(() => import("../pages/ArtistDetails/ArtistReleaseListPage")),
   album: trackLoad(() => import("../pages/album/AlbumPage")),
+  label: trackLoad(() => import("../pages/LabelPage")),
   activity: trackLoad(() => import("../pages/ActivityPage")),
   playlists: trackLoad(() => import("../pages/playlists/PlaylistsPage")),
   playlist: trackLoad(() => import("../pages/playlists/PlaylistDetailPage")),

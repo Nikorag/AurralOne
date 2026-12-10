@@ -36,10 +36,13 @@ const RESET_TABLES = [
   "podcasts",
   "slskd_transfer_history",
   "download_jobs",
-  "download_job_cancellations",
+  "rejected_download_sources",
   "download_cancellations",
   "download_provider_work",
   "share_links",
+  "friend_library_downloads",
+  "friend_library_grants",
+  "connected_friend_libraries",
   "inbox_items",
   "news_articles",
   "trending_chart_days",
@@ -96,6 +99,10 @@ export async function cleanupIsolatedState(paths: IsolatedStatePaths) {
   try {
     const { shutdownJobWorkers } = await import("../../backend/services/jobs/worker.ts");
     await shutdownJobWorkers({ timeoutMs: 5000 });
+  } catch {}
+  try {
+    const { closeFilePublication } = await import("../../backend/services/downloadUtils.ts");
+    await closeFilePublication();
   } catch {}
   try {
     const { db } = await import("../../backend/config/db-sqlite.ts");

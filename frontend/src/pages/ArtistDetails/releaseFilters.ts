@@ -1,10 +1,12 @@
 import type { ReleaseGroup } from "./utils.ts";
+import { artistReleaseKind } from "../../../../lib/artistDiscography.ts";
 
 const hasReleaseGroupType = (releaseGroup: ReleaseGroup | null | undefined, type: string) =>
   releaseGroup?.["primary-type"] === type ||
   (releaseGroup?.["secondary-types"] || []).includes(type);
 
 export const isStudioRelease = (releaseGroup: ReleaseGroup | null | undefined) =>
+  releaseGroup?.typeKnown !== false &&
   (releaseGroup?.["secondary-types"] || []).every((type) => type === "Compilation");
 
 export const matchesReleaseGroupTab = (
@@ -14,24 +16,22 @@ export const matchesReleaseGroupTab = (
 ) => {
   if (!includeOtherReleases && !isStudioRelease(releaseGroup)) return false;
   if (tab === "all") return true;
+  if (releaseGroup?.typeKnown === false) return false;
   const isCompilation = hasReleaseGroupType(releaseGroup, "Compilation");
   if (tab === "compilations") return isCompilation;
   if (isCompilation) return false;
-  if (tab === "singles") {
-    const primaryType = releaseGroup?.["primary-type"];
-    return primaryType !== undefined && ["EP", "Single"].includes(primaryType);
-  }
-  return releaseGroup?.["primary-type"] === "Album";
+  const primaryType = releaseGroup?.["primary-type"];
+  if (tab === "singles") return primaryType === "EP" || primaryType === "Single";
+  return primaryType === "Album";
 };
 
-export const preferStudioReleases = <T extends ReleaseGroup>(releaseGroups: T[], tab: string) => {
-  const studio = releaseGroups.filter((releaseGroup) =>
-    matchesReleaseGroupTab(releaseGroup, tab, false),
-  );
-  return studio.length > 0
-    ? studio
-    : releaseGroups.filter((releaseGroup) => matchesReleaseGroupTab(releaseGroup, tab));
-};
+export const matchesDiscographyTab = (release: ReleaseGroup, tab: string) =>
+  tab === "all" ||
+  artistReleaseKind({
+    type: release["primary-type"],
+    secondaryTypes: release["secondary-types"],
+    typeKnown: release.typeKnown,
+  }) === tab;
 
 export const matchesReleaseGroupSearch = (
   releaseGroup: ReleaseGroup | null | undefined,

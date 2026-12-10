@@ -14,7 +14,7 @@ import { Select } from "../../../components/Select";
 import { useAudioQueue } from "../../../contexts/audioQueueContext";
 import { SettingsCommitInput, SettingsInput } from "../components/SettingsField";
 import { formatDate } from "../../../utils/dateTime.ts";
-import { readSpotifyExport } from "../../../utils/spotifyExportFiles.ts";
+import { readImportedHistory } from "../../../utils/spotifyExportFiles.ts";
 import { SettingsLink } from "../../../navigation/settingsRoute";
 import {
   HISTORY_SERVERS,
@@ -126,6 +126,11 @@ function useScrobbleActions(provider: ScrobbleProvider) {
   return { busy, run, refresh, disconnect };
 }
 
+function tokenDetailNote(provider: ScrobbleProvider, status: ConnectionStatus) {
+  if (status?.connected === true) return `${connectedLabel(status)}.`;
+  return provider === "koito" ? "Uses the Koito URL above." : undefined;
+}
+
 function TokenDetail({
   provider,
   status,
@@ -134,16 +139,24 @@ function TokenDetail({
   status: ConnectionStatus;
 }) {
   const connected = status?.connected === true;
+  const isKoito = provider === "koito";
   const { busy, run, disconnect } = useScrobbleActions(provider);
   const [token, setToken] = useState("");
+  const [serverUrl, setServerUrl] = useState(
+    provider === "listenbrainz" ? (status?.baseUrl ?? "") : "",
+  );
   const label = PROVIDER_LABELS[provider];
 
   const connect = async () => {
     const linked = await run(
       () =>
-        provider === "koito"
+        isKoito
           ? parseResponse(scrobblingClient.koito.link.$put({ json: { token } }))
-          : parseResponse(scrobblingClient.listenbrainz.link.$put({ json: { token } })),
+          : parseResponse(
+              scrobblingClient.listenbrainz.link.$put({
+                json: { token, url: serverUrl.trim() || undefined },
+              }),
+            ),
       `${label} connected.`,
       `Couldn't connect ${label}`,
     );
@@ -151,26 +164,33 @@ function TokenDetail({
   };
 
   return (
-    <SettingsGroup
-      title="Scrobbling"
-      note={
-        connected
-          ? `${connectedLabel(status)}.`
-          : provider === "koito"
-            ? "Uses the Koito URL above."
-            : undefined
-      }
-    >
+    <SettingsGroup title="Scrobbling" note={tokenDetailNote(provider, status)}>
       <form
         onSubmit={(event) => {
           event.preventDefault();
           void connect();
         }}
       >
+        {isKoito ? null : (
+          <SettingsRow
+            label="Server URL"
+            htmlFor="scrobble-server-url"
+            help="Leave empty for ListenBrainz.org, or enter a compatible server URL."
+          >
+            <SettingsInput
+              id="scrobble-server-url"
+              type="url"
+              autoComplete="off"
+              placeholder="https://api.listenbrainz.org"
+              value={serverUrl}
+              onChange={(event) => setServerUrl(event.target.value)}
+            />
+          </SettingsRow>
+        )}
         <SettingsRow
-          label={provider === "koito" ? "API key" : "User token"}
+          label={isKoito ? "API key" : "User token"}
           htmlFor="scrobble-token"
-          help={provider === "listenbrainz" ? "Find it in your ListenBrainz settings." : undefined}
+          help={isKoito ? undefined : "Find it in your ListenBrainz settings."}
         >
           <SettingsInput
             id="scrobble-token"
@@ -201,6 +221,28 @@ function TokenDetail({
   );
 }
 
+function formatImportedHistoryStatus(spotify: unknown) {
+  if (spotify === undefined) return null;
+  if (spotify) return { label: "History" };
+  return { label: "Not set up", tone: "muted" as const };
+}
+
+function ScrobbleStatusSection({
+  provider,
+  isError,
+  data,
+}: {
+  provider: ScrobbleProvider;
+  isError: boolean;
+  data: ReturnType<typeof useScrobbleStatus>["data"];
+}) {
+  if (isError) {
+    return <SettingsNote tone="warning">Couldn&apos;t load scrobbling.</SettingsNote>;
+  }
+  if (!data) return null;
+  return <TokenDetail provider={provider} status={data[provider]} />;
+}
+
 function ServiceDetail({ provider }: { provider: ScrobbleProvider }) {
   const { history, save } = useListenHistory();
   const scrobbleStatus = useScrobbleStatus();
@@ -225,11 +267,11 @@ function ServiceDetail({ provider }: { provider: ScrobbleProvider }) {
           />
         </SettingsRow>
       </SettingsGroup>
-      {scrobbleStatus.isError ? (
-        <SettingsNote tone="warning">Couldn&apos;t load scrobbling.</SettingsNote>
-      ) : !scrobbleStatus.data ? null : (
-        <TokenDetail provider={provider} status={scrobbleStatus.data[provider]} />
-      )}
+      <ScrobbleStatusSection
+        provider={provider}
+        isError={scrobbleStatus.isError}
+        data={scrobbleStatus.data}
+      />
     </SettingsPage>
   );
 }
@@ -344,7 +386,7 @@ const spotifyHistoryHelp = (summary: NonNullable<SpotifyHistorySummary>) =>
     .filter(Boolean)
     .join(" · ");
 
-function SpotifyDetail() {
+function ImportedHistoryDetail() {
   const { user } = useAuth();
   const queryClient = useQueryClient();
   const { showSuccess, showError } = useToast();
@@ -360,7 +402,7 @@ function SpotifyDetail() {
       showSuccess(done);
     } catch (error) {
       const failure = readApiError(error);
-      showError(failure.error || failure.text || "Couldn't update your Spotify history");
+      showError(failure.error || failure.text || "Couldn't update your imported history");
     } finally {
       setBusy(false);
     }
@@ -368,21 +410,22 @@ function SpotifyDetail() {
 
   const importFiles = (files: File[]) =>
     run(async () => {
-      const artists = await readSpotifyExport(files);
-      if (artists.length === 0) throw new Error("No Spotify listening history in those files.");
+      const artists = await readImportedHistory(files);
+      if (artists.length === 0)
+        throw new Error("No listening history in those files. Takeout exports need to be JSON.");
       return parseResponse(discoveryClient["spotify-import"].$put({ json: { artists } }));
-    }, "Spotify history imported. Your recommendations are rebuilding.");
+    }, "History imported. Your recommendations are rebuilding.");
 
   const remove = () => {
-    if (!window.confirm("Remove your Spotify history from your recommendations?")) return;
+    if (!window.confirm("Remove your imported history from your recommendations?")) return;
     void run(
       () => parseResponse(discoveryClient["spotify-import"].$delete()),
-      "Spotify history removed.",
+      "Imported history removed.",
     );
   };
 
   return (
-    <SettingsPage title="Spotify" back="Listening">
+    <SettingsPage title="Imported history" back="Listening">
       <SettingsGroup title="History">
         <SettingsRow
           label="Data export"
@@ -391,15 +434,25 @@ function SpotifyDetail() {
               spotifyHistoryHelp(summary)
             ) : (
               <>
-                Choose your Spotify data export.{" "}
+                Get yours from{" "}
                 <a
                   href={SPOTIFY_PRIVACY_URL}
                   target="_blank"
                   rel="noreferrer"
                   className="settings-link"
                 >
-                  Request it
+                  Spotify
+                </a>{" "}
+                or{" "}
+                <a
+                  href="https://takeout.google.com/"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="settings-link"
+                >
+                  Google Takeout
                 </a>
+                . Takeout exports need to be JSON, not HTML.
               </>
             )
           }
@@ -461,7 +514,7 @@ export function ListeningSection() {
   );
 
   if (provider) return <ServiceDetail provider={provider} />;
-  if (item === "spotify") return <SpotifyDetail />;
+  if (item === "spotify") return <ImportedHistoryDetail />;
   if (historyServer === "plex") return <PlexDetail />;
   if (historyServer) return <HistoryServerDetail provider={historyServer} />;
   if (item === "blocklist") return <BlocklistDetail />;
@@ -503,14 +556,8 @@ export function ListeningSection() {
         ))}
         <SettingsServiceRow
           to="listening/spotify"
-          name="Spotify"
-          status={
-            spotify === undefined
-              ? null
-              : spotify
-                ? { label: "History" }
-                : { label: "Not set up", tone: "muted" }
-          }
+          name="Imported history"
+          status={formatImportedHistoryStatus(spotify)}
         />
         {shownHistoryServers.map((id) => (
           <SettingsServiceRow

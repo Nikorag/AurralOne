@@ -11,7 +11,13 @@ import {
   normalizePlaylistTrackEntry,
 } from "../utils/staticPlaylists.ts";
 
-type SaveTrack = { id: string; artistName: string; trackName: string };
+type SaveTrack = {
+  id: string;
+  artistName: string;
+  trackName: string;
+  libraryTrackId?: string | number | null;
+  libraryAlbumId?: string | number | null;
+};
 type PlaylistSaveTarget =
   | { mode: "new"; name?: string | null }
   | { mode?: "existing"; playlistId: string };
@@ -49,9 +55,8 @@ export function useTrackSaveActions() {
       setPlaylistsError("");
       try {
         let name;
-        if (target?.mode === "new") {
-          const requested =
-            String(target?.name || "").trim() || getDefaultPlaylistName(payloads[0]);
+        if (target.mode === "new") {
+          const requested = String(target.name || "").trim() || getDefaultPlaylistName(payloads[0]);
           await parseResponse(
             staticPlaylistsClient["static-playlists"].$post({
               json: { name: requested, tracks: payloads },
@@ -98,7 +103,7 @@ export function useTrackSaveActions() {
 
   const handleAddTrackToPlaylist = useCallback(
     async (track: SaveTrack, target: PlaylistSaveTarget) => {
-      setPlaylistSavingKey(String(track?.id ?? ""));
+      setPlaylistSavingKey(String(track.id));
       try {
         await saveToPlaylist([track], target);
       } finally {
@@ -128,11 +133,11 @@ export function useTrackSaveActions() {
         showError("Track details are incomplete");
         return;
       }
-      setLibraryTrackSavingKey(String(track?.id ?? ""));
+      setLibraryTrackSavingKey(String(track.id));
       try {
         const result = await downloadTrackToLibrary(payload);
         showSuccess(
-          result?.alreadyOwned
+          result.alreadyOwned
             ? `${payload.trackName} is already in your library`
             : `Queued ${payload.trackName} for your library`,
         );
@@ -158,7 +163,7 @@ export function useTrackSaveActions() {
       for (const payload of payloads) {
         try {
           const result = await downloadTrackToLibrary(payload);
-          if (result?.alreadyOwned) owned += 1;
+          if (result.alreadyOwned) owned += 1;
           else queued += 1;
         } catch {
           failed += 1;

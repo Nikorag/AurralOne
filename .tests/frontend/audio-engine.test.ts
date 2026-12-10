@@ -140,6 +140,10 @@ test("preloading the next track adds no audio element", () => {
 
 test("the persistent element keeps normal pause, resume, seek, volume, and mute behavior", () => {
   const { engine, nodes } = setup();
+  const seenPositions: number[] = [];
+  const unsubscribeSeek = engine.subscribeSeek(() => {
+    seenPositions.push(engine.getPosition());
+  });
   engine.setVolume(0.4);
   engine.setMuted(true);
 
@@ -150,11 +154,13 @@ test("the persistent element keeps normal pause, resume, seek, volume, and mute 
   });
   const active = nodes[0];
   assert.ok(active);
+  engine.seek(50);
+  assert.deepEqual(seenPositions, [50]);
   active.readyState = 1;
   active.dispatchEvent(new Event("loadedmetadata"));
   active.dispatchEvent(new Event("canplay"));
 
-  assert.equal(active.currentTime, 42);
+  assert.equal(active.currentTime, 50);
   assert.equal(active.volume, 0.4);
   assert.equal(active.muted, true);
   assert.equal(state(engine), "idle");
@@ -164,8 +170,16 @@ test("the persistent element keeps normal pause, resume, seek, volume, and mute 
   assert.equal(state(engine), "playing");
   engine.seek(75);
   assert.equal(active.currentTime, 75);
+  assert.deepEqual(seenPositions, [50, 75]);
   engine.pause();
   assert.equal(state(engine), "idle");
+
+  active.currentTime = 90;
+  active.dispatchEvent(new Event("seeked"));
+  assert.deepEqual(seenPositions, [50, 75, 90]);
+  unsubscribeSeek();
+  engine.seek(100);
+  assert.deepEqual(seenPositions, [50, 75, 90]);
 });
 
 test("playback state stays truthful through every kind of pause", async () => {
@@ -263,6 +277,139 @@ test("a queued track is levelled only when its loudness arrives before it plays"
   }
 });
 
+test("replaying a track applies its cached loudness without another HEAD request", async (t) => {
+  vi.stubGlobal("window", {
+    location: { href: "https://aurral.test/", origin: "https://aurral.test" },
+  });
+  const answers: (() => void)[] = [];
+  vi.stubGlobal(
+    "fetch",
+    (_url: string, { signal }: RequestInit) =>
+      new Promise<Response>((resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(signal.reason));
+        answers.push(() =>
+          resolve(new Response(null, { headers: { "X-Aurral-Loudness": "-6.0" } })),
+        );
+      }),
+  );
+  t.onTestFinished(() => {
+    vi.unstubAllGlobals();
+  });
+  const levelled = 0.5 * levelingGain(-6);
+  const { engine, nodes } = setup();
+  engine.setLeveling(true);
+  engine.setVolume(0.5);
+  const first = "https://aurral.test/api/tracks/first";
+
+  engine.load({ src: first });
+  const active = nodes[0];
+  assert.ok(active);
+  active.start();
+  answers[0]?.();
+  await flushPromises();
+  assert.equal(active.volume, 0.5);
+
+  engine.load({ src: "https://aurral.test/api/tracks/second" });
+  assert.equal(answers.length, 2);
+  engine.load({ src: first });
+  assert.equal(answers.length, 2);
+  assert.equal(active.volume, levelled);
+  await flushPromises();
+
+  assert.equal(active.volume, levelled);
+});
+
+test("repeat-one keeps loudness when the same src loads again", async (t) => {
+  vi.stubGlobal("window", {
+    location: { href: "https://aurral.test/", origin: "https://aurral.test" },
+  });
+  const answers: (() => void)[] = [];
+  vi.stubGlobal(
+    "fetch",
+    (_url: string, { signal }: RequestInit) =>
+      new Promise<Response>((resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(signal.reason));
+        answers.push(() =>
+          resolve(new Response(null, { headers: { "X-Aurral-Loudness": "-6.0" } })),
+        );
+      }),
+  );
+  t.onTestFinished(() => {
+    vi.unstubAllGlobals();
+  });
+  const levelled = 0.5 * levelingGain(-6);
+  const src = "https://aurral.test/api/tracks/repeated";
+
+  for (const answeredAt of ["before the replay", "after the replay"] as const) {
+    answers.length = 0;
+    const { engine, nodes } = setup();
+    engine.setLeveling(true);
+    engine.setVolume(0.5);
+    engine.load({
+      src,
+      onEnd: () => {
+        engine.load({ src });
+      },
+    });
+    const active = nodes[0];
+    assert.ok(active);
+    active.start();
+    if (answeredAt === "before the replay") {
+      answers[0]?.();
+      await flushPromises();
+    }
+
+    active.finish();
+    assert.equal(answers.length, 1, answeredAt);
+    if (answeredAt === "before the replay") {
+      assert.equal(active.volume, levelled, answeredAt);
+    } else {
+      assert.equal(active.volume, 0.5, answeredAt);
+      answers[0]?.();
+    }
+    await flushPromises();
+
+    assert.equal(active.volume, levelled, answeredAt);
+  }
+});
+
+test("repeat-one retries loudness after a failed HEAD request", async (t) => {
+  vi.stubGlobal("window", {
+    location: { href: "https://aurral.test/", origin: "https://aurral.test" },
+  });
+  let calls = 0;
+  vi.stubGlobal("fetch", () => {
+    calls += 1;
+    if (calls === 1) return Promise.reject(new Error("offline"));
+    return Promise.resolve(new Response(null, { headers: { "X-Aurral-Loudness": "-6.0" } }));
+  });
+  t.onTestFinished(() => {
+    vi.unstubAllGlobals();
+  });
+  const levelled = 0.5 * levelingGain(-6);
+  const src = "https://aurral.test/api/tracks/retry";
+  const { engine, nodes } = setup();
+  engine.setLeveling(true);
+  engine.setVolume(0.5);
+  engine.load({
+    src,
+    onEnd: () => {
+      engine.load({ src });
+    },
+  });
+  const active = nodes[0];
+  assert.ok(active);
+  active.start();
+  await flushPromises();
+  assert.equal(calls, 1);
+  assert.equal(active.volume, 0.5);
+
+  active.finish();
+  await flushPromises();
+  assert.equal(calls, 2);
+  assert.equal(active.volume, levelled);
+});
+
 test("Deezer preview URLs skip loudness HEAD checks and loudness fetches do not follow redirects", async (t) => {
   vi.stubGlobal("window", {
     location: { href: "https://aurral.test/", origin: "https://aurral.test" },
@@ -304,4 +451,120 @@ test("only Aurral streams fall back to FLAC, and only once", (t) => {
   assert.equal(flacFallback("https://aurral.test/api/library/stream/1/2?format=flac"), null);
   assert.equal(flacFallback("https://aurral.test/api/deezer/preview/12345"), null);
   assert.equal(flacFallback("https://cdn.example/preview.mp3"), null);
+});
+
+test("audio engine switches output sinks and reports failure without corrupting state", async () => {
+  const { engine: unsupported } = setup();
+  assert.equal(unsupported.getOutputSnapshot().supportsSinkId, false);
+  assert.equal(await unsupported.setSinkId("dac-1"), false);
+
+  class SinkAudio extends FakeAudio {
+    sinkId = "";
+    sinkCalls: string[] = [];
+    failNext = false;
+
+    async setSinkId(id: string) {
+      this.sinkCalls.push(id);
+      if (this.failNext) {
+        this.failNext = false;
+        throw new DOMException("Device not found", "NotFoundError");
+      }
+      this.sinkId = id;
+    }
+  }
+
+  const node = new SinkAudio();
+  const engine = createAudioEngine(() => node as unknown as HTMLAudioElement);
+  let notifications = 0;
+  const unsubscribe = engine.subscribeOutput(() => {
+    notifications += 1;
+  });
+
+  assert.equal(engine.getOutputSnapshot().supportsSinkId, true);
+  assert.equal(engine.getOutputSnapshot().sinkId, "");
+
+  assert.equal(await engine.setSinkId("dac-1"), true);
+  assert.equal(engine.getOutputSnapshot().sinkId, "dac-1");
+  assert.equal(notifications, 1);
+
+  node.failNext = true;
+  await assert.rejects(() => engine.setSinkId("gone-device"), /Device not found/);
+  assert.equal(engine.getOutputSnapshot().sinkId, "dac-1");
+  assert.equal(notifications, 1);
+
+  assert.equal(await engine.setSinkId(""), true);
+  assert.equal(engine.getOutputSnapshot().sinkId, "");
+  assert.deepEqual(node.sinkCalls, ["dac-1", "gone-device", ""]);
+  unsubscribe();
+});
+
+test("audio engine tracks Safari AirPlay availability and wireless target state", () => {
+  class AirPlayAudio extends FakeAudio {
+    pickerCalls = 0;
+    webkitCurrentPlaybackTargetIsWireless = false;
+    attributes = new Map<string, string>();
+
+    setAttribute(name: string, value: string) {
+      this.attributes.set(name, value);
+    }
+
+    webkitShowPlaybackTargetPicker() {
+      this.pickerCalls += 1;
+    }
+  }
+
+  const node = new AirPlayAudio();
+  const engine = createAudioEngine(() => node as unknown as HTMLAudioElement);
+  let notifications = 0;
+  const unsubscribe = engine.subscribeOutput(() => {
+    notifications += 1;
+  });
+
+  assert.equal(node.attributes.get("x-webkit-airplay"), "allow");
+  assert.equal(engine.getOutputSnapshot().airplayAvailable, false);
+  assert.equal(engine.getOutputSnapshot().airplayWireless, false);
+
+  const availableEvent = Object.assign(new Event("webkitplaybacktargetavailabilitychanged"), {
+    availability: "available",
+  });
+  node.dispatchEvent(availableEvent);
+  assert.equal(engine.getOutputSnapshot().airplayAvailable, true);
+  assert.equal(notifications, 1);
+
+  assert.equal(engine.showAirPlayPicker(), true);
+  assert.equal(node.pickerCalls, 1);
+
+  node.webkitCurrentPlaybackTargetIsWireless = true;
+  node.dispatchEvent(new Event("webkitcurrentplaybacktargetiswirelesschanged"));
+  assert.equal(engine.getOutputSnapshot().airplayWireless, true);
+  assert.equal(notifications, 2);
+
+  unsubscribe();
+});
+
+test("audio engine surfaces NotAllowedError as blocked on load and play", async () => {
+  class AutoplayBlockedAudio extends FakeAudio {
+    override play() {
+      this.playCalls += 1;
+      return Promise.reject(new DOMException("Autoplay blocked", "NotAllowedError"));
+    }
+  }
+
+  const node = new AutoplayBlockedAudio();
+  const engine = createAudioEngine(() => node as unknown as HTMLAudioElement);
+  let blockedCallbacks = 0;
+
+  engine.load({
+    src: "/api/tracks/first",
+    autoplay: true,
+    onPlayBlocked: () => {
+      blockedCallbacks += 1;
+    },
+  });
+  assert.equal(await engine.waitForPlayResult(), "blocked");
+  assert.equal(blockedCallbacks, 1);
+
+  engine.play();
+  assert.equal(await engine.waitForPlayResult(), "blocked");
+  assert.equal(blockedCallbacks, 2);
 });

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { parseResponse } from "hono/client";
 import { downloadClientSettingsClient } from "../../../../utils/api/clients/downloadClientSettings.ts";
 import { DotLoader } from "../../../../components/DotLoader";
@@ -27,7 +27,7 @@ type TestStatus =
 export const clientConfig = (
   settings: ServerSettings["settings"],
   definition: DownloadClientDefinition,
-): Record<string, unknown> => settings.integrations?.[definition.key] || {};
+): Record<string, unknown> => settings.integrations[definition.key];
 
 export function isClientEnabled(
   definition: DownloadClientDefinition,
@@ -42,19 +42,54 @@ export function isClientConfigured(
   health: ServerSettings["health"],
 ) {
   if (definition.healthKey) return health?.[definition.healthKey] === true;
-  return (definition.validation?.required || []).every((key) => String(config[key] || "").trim());
+  return definition.validation.required.every((key) => String(config[key] || "").trim());
 }
 
 function missingRequiredFields(
   definition: DownloadClientDefinition,
   config: Record<string, unknown>,
 ) {
-  return (definition.validation?.required || [])
+  return definition.validation.required
     .filter((key) => !String(config[key] || "").trim())
     .map((key) => definition.fields.find((field) => field.key === key)?.label || key);
 }
 
-export function DownloadClientDetail({ definition }: { definition: DownloadClientDefinition }) {
+function validateClientBeforeTest(
+  definition: DownloadClientDefinition,
+  config: Record<string, unknown>,
+): string | null {
+  if (definition.testRequiresEnabled && !isClientEnabled(definition, config)) {
+    return `Enable ${definition.label} and enter its required settings first.`;
+  }
+  const missing = missingRequiredFields(definition, config);
+  if (missing.length > 0) {
+    return `Enter ${missing.join(" and ")} first.`;
+  }
+  return null;
+}
+
+function interpretClientTestResult(
+  label: string,
+  result: { warning?: unknown; message?: string; soulseekConnected?: boolean },
+): { status: TestStatus; toast: "info" | "success"; toastMessage: string } {
+  if (result.warning || result.soulseekConnected === false) {
+    const warning = result.message || `${label} is reachable, but its service is not connected`;
+    return { status: { tone: "warning", message: warning }, toast: "info", toastMessage: warning };
+  }
+  return {
+    status: { tone: "success", message: "Connected." },
+    toast: "success",
+    toastMessage: result.message || `${label} connection OK`,
+  };
+}
+
+export function DownloadClientDetail({
+  definition,
+  footer,
+}: {
+  definition: DownloadClientDefinition;
+  footer?: ReactNode;
+}) {
   const { settings, updateSettings, handleSaveSettings, showSuccess, showError, showInfo } =
     useServerSettings();
   const [testing, setTesting] = useState(false);
@@ -78,13 +113,9 @@ export function DownloadClientDetail({ definition }: { definition: DownloadClien
   };
 
   const test = async () => {
-    const missing = missingRequiredFields(definition, config);
-    if (definition.testRequiresEnabled && !isClientEnabled(definition, config)) {
-      fail(`Enable ${definition.label} and enter its required settings first.`);
-      return;
-    }
-    if (missing.length > 0) {
-      fail(`Enter ${missing.join(" and ")} first.`);
+    const validationError = validateClientBeforeTest(definition, config);
+    if (validationError) {
+      fail(validationError);
       return;
     }
 
@@ -98,20 +129,10 @@ export function DownloadClientDetail({ definition }: { definition: DownloadClien
           json: config,
         }),
       );
-      if (!(result.success || result.ok)) {
-        fail(result.message || `${definition.label} connection failed`);
-      } else if (
-        result.warning ||
-        ("soulseekConnected" in result && result.soulseekConnected === false)
-      ) {
-        const warning =
-          result.message || `${definition.label} is reachable, but its service is not connected`;
-        setTestStatus({ tone: "warning", message: warning });
-        showInfo(warning);
-      } else {
-        setTestStatus({ tone: "success", message: "Connected." });
-        showSuccess(result.message || `${definition.label} connection OK`);
-      }
+      const outcome = interpretClientTestResult(definition.label, result);
+      setTestStatus(outcome.status);
+      if (outcome.toast === "info") showInfo(outcome.toastMessage);
+      else showSuccess(outcome.toastMessage);
     } catch (error) {
       const failure = readApiError(error);
       fail(
@@ -141,22 +162,34 @@ export function DownloadClientDetail({ definition }: { definition: DownloadClien
           <SettingsNote tone="warning">{testStatus.message}</SettingsNote>
         ) : null}
       </SettingsGroup>
+      {footer}
     </SettingsPage>
   );
 }
 
-export function AddDownloadClient({ available }: { available: DownloadClientDefinition[] }) {
+export function AddDownloadClient({
+  available,
+  managedSlskdAvailable = false,
+}: {
+  available: DownloadClientDefinition[];
+  managedSlskdAvailable?: boolean;
+}) {
   const { settings, updateSettings } = useServerSettings();
   const route = useSettingsRoute();
 
   const add = (definition: DownloadClientDefinition) => {
-    updateSettings({
-      ...settings,
-      integrations: {
-        ...settings.integrations,
-        [definition.key]: { ...clientConfig(settings, definition), enabled: true },
-      },
-    });
+    const existing = clientConfig(settings, definition);
+    const openManagedSetup =
+      definition.key === "slskd" && managedSlskdAvailable && !String(existing.url || "").trim();
+    if (!openManagedSetup) {
+      updateSettings({
+        ...settings,
+        integrations: {
+          ...settings.integrations,
+          [definition.key]: { ...existing, enabled: true },
+        },
+      });
+    }
     route.open(`downloads/${definition.key}`);
   };
 

@@ -99,6 +99,7 @@
   max-width: 52rem;
   margin: 0;
   overflow-wrap: anywhere;
+  font-family: var(--font-display);
   font-size: var(--aurral-font-display);
   font-weight: 700;
   letter-spacing: var(--aurral-tracking-display);
@@ -358,7 +359,7 @@ button.artist-track__text {
 }
 
 .artist-track.is-unplayable .artist-track__title {
-  color: var(--aurral-text-muted);
+  color: var(--aurral-text-subtle);
 }
 
 @media (hover: hover) and (pointer: fine) and (min-width: 768px) {

@@ -21,7 +21,11 @@ import {
   markPlaylistDownloadWorkCancelled,
   restoreMarkedPlaylistDownloadWork,
 } from "../../../services/downloadJobs/downloadCancellationService.ts";
-import { buildFlowFromTemplate, listFlowTemplates } from "../../../services/flows/flowTemplates.ts";
+import {
+  buildFlowFromTemplate,
+  flowTemplateCover,
+  listFlowTemplates,
+} from "../../../services/flows/flowTemplates.ts";
 import { getDiscoverPlaylistPreset } from "../../../config/discoverPlaylistPresets.ts";
 import { browseCoverFile } from "../../../services/discovery/browseCovers.ts";
 import { sendImageFile } from "../../shared/sendImageFile.ts";
@@ -129,11 +133,7 @@ export default new Hono<AppEnv>()
       const template = getDiscoverPlaylistPreset(c.req.param("templateId"));
       if (!template) return c.json({ error: "Flow template not found" }, 404);
       try {
-        const file = await browseCoverFile({
-          title: template.name,
-          template: template.cover,
-          artist: null,
-        });
+        const file = await browseCoverFile(flowTemplateCover(template));
         c.header("Cache-Control", "private, max-age=31536000, immutable");
         const sent = await sendImageFile(c, file, Number(c.req.valid("query").w), {
           contentType: "image/webp",
@@ -158,18 +158,12 @@ export default new Hono<AppEnv>()
         );
       }
       const { templateId, ...fields } = c.req.valid("json");
-      let template = null;
+      let payload = fields;
       if (templateId) {
-        try {
-          template = buildFlowFromTemplate(user, templateId);
-        } catch (error) {
-          const failure = asAppError(error);
-          if (!failure?.statusCode) throw error;
-          return c.json({ error: failure.message, message: failure.message }, errorStatus(failure));
-        }
+        const template = buildFlowFromTemplate(user, templateId);
         if (fields.name.trim()) template.name = fields.name.trim();
+        payload = template;
       }
-      const payload = template ?? fields;
       const validationError = flowPayloadError(payload);
       if (validationError) {
         return c.json({ error: validationError, message: validationError }, 400);
@@ -184,6 +178,9 @@ export default new Hono<AppEnv>()
       return c.json({ success: true, flow }, 200);
     } catch (error) {
       const failure = asAppError(error);
+      if (failure?.statusCode) {
+        return c.json({ error: failure.message, message: failure.message }, errorStatus(failure));
+      }
       return c.json({ error: "Failed to create flow", message: failure?.message }, 500);
     }
   })

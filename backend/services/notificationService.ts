@@ -173,9 +173,8 @@ export async function deliverQueuedNotification(
     return;
   }
   if (payload.kind === "jellyfin") {
-    const jellyfin = dbOps.getSettings().integrations?.jellyfinScan;
-    if (jellyfin?.url && jellyfin.apiKey)
-      await jellyfinRequest("POST", "/Library/Refresh", jellyfin);
+    const jellyfin = dbOps.getSettings().integrations.jellyfinScan;
+    if (isJellyfinConfigured(jellyfin)) await jellyfinRequest("POST", "/Library/Refresh", jellyfin);
     return;
   }
   await sendWebhookDirect(
@@ -184,6 +183,10 @@ export async function deliverQueuedNotification(
     payload.vars,
   );
 }
+
+const isJellyfinConfigured = <T extends { url?: string | null; apiKey?: string | null }>(
+  jellyfin: T | undefined,
+): jellyfin is T & { url: string; apiKey: string } => Boolean(jellyfin?.url && jellyfin.apiKey);
 
 type Notice = {
   title: string;
@@ -196,8 +199,7 @@ function notify(event: NotificationEvent, { title, message, vars = {}, plugin }:
   try {
     const { integrations } = dbOps.getSettings();
     if (plugin) emitPluginEvent("notification", { title, message, ...plugin });
-    const jellyfin = integrations?.jellyfinScan;
-    if (event === "notifyTrackAdded" && jellyfin?.url && jellyfin.apiKey) {
+    if (event === "notifyTrackAdded" && isJellyfinConfigured(integrations.jellyfinScan)) {
       notificationQueue.enqueue(
         { kind: "jellyfin" },
         { delayMs: JELLYFIN_SCAN_DELAY_MS, mergeInto: () => ({ kind: "jellyfin" }) },
@@ -206,7 +208,7 @@ function notify(event: NotificationEvent, { title, message, vars = {}, plugin }:
     const resolved = Object.fromEntries(
       Object.entries({ ...vars, title, message, event }).filter(([, value]) => value),
     );
-    for (const webhook of integrations?.webhooks ?? []) {
+    for (const webhook of integrations.webhooks ?? []) {
       if (!webhook.events?.includes(event)) continue;
       notificationQueue.enqueue({
         kind: "webhook",

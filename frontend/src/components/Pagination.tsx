@@ -1,5 +1,40 @@
 import { ArrowLeft, ArrowRight } from "./icons";
 import TooltipButton from "./TooltipButton";
+import { Select } from "./Select";
+import { paginationPages, paginationRange } from "../utils/pagination.ts";
+
+type NumberedPaginationOptions = {
+  total: number | null;
+  pageSize: number;
+  pageSizes: readonly number[];
+  onPageSize: (size: number) => void;
+};
+
+function PaginationSizeControl({
+  numbered,
+  page,
+}: {
+  numbered: NumberedPaginationOptions;
+  page: number;
+}) {
+  return (
+    <>
+      <div className="native-library-pagination__size">
+        {numbered.total === null ? "Items per group" : "Items per page"}
+        <Select
+          className=""
+          aria-label={numbered.total === null ? "Items per group per page" : "Items per page"}
+          value={numbered.pageSize}
+          options={numbered.pageSizes.map((size) => ({ value: size, label: String(size) }))}
+          onChange={numbered.onPageSize}
+        />
+      </div>
+      {numbered.total !== null && (
+        <span>{paginationRange(page, numbered.pageSize, numbered.total)}</span>
+      )}
+    </>
+  );
+}
 
 export default function Pagination({
   page,
@@ -7,16 +42,26 @@ export default function Pagination({
   hasMore = false,
   label,
   onChange,
+  numbered,
 }: {
   page: number;
   pageCount: number;
   hasMore?: boolean;
   label: string;
   onChange: (page: number) => void;
+  numbered?: NumberedPaginationOptions;
 }) {
-  if (pageCount <= 1 && !hasMore) return null;
+  if (!numbered && pageCount <= 1 && !hasMore) return null;
   return (
-    <nav className="native-library-pagination" aria-label={label}>
+    <nav
+      className={
+        numbered
+          ? "native-library-pagination native-library-pagination--numbered"
+          : "native-library-pagination"
+      }
+      aria-label={label}
+    >
+      {numbered && <PaginationSizeControl numbered={numbered} page={page} />}
       <TooltipButton
         className="native-library-icon-button"
         onClick={() => onChange(page - 1)}
@@ -26,7 +71,28 @@ export default function Pagination({
       >
         <ArrowLeft aria-hidden="true" />
       </TooltipButton>
-      <span>{hasMore ? `Page ${page}` : `Page ${page} of ${pageCount}`}</span>
+      {numbered ? (
+        paginationPages(page, pageCount).map((entry, index) =>
+          entry === "gap" ? (
+            <span key={`gap-${index}`} aria-hidden="true">
+              …
+            </span>
+          ) : (
+            <button
+              key={entry}
+              type="button"
+              className={`native-library-icon-button${entry === page ? " is-active" : ""}`}
+              aria-current={entry === page ? "page" : undefined}
+              aria-label={`Page ${entry}`}
+              onClick={() => onChange(entry)}
+            >
+              {entry}
+            </button>
+          ),
+        )
+      ) : (
+        <span>{hasMore ? `Page ${page}` : `Page ${page} of ${pageCount}`}</span>
+      )}
       <TooltipButton
         className="native-library-icon-button"
         onClick={() => onChange(page + 1)}

@@ -36,7 +36,7 @@ const [
   { processPipelineJob },
   { withPlaylistMutationLock },
   { scanMusicRoot },
-  { playbackTaskQueue },
+  { playbackTaskQueue, systemTaskQueue },
   { processSystemTask },
   { refreshCompletedPipelinePlaylist },
   { systemTaskSchema },
@@ -176,6 +176,24 @@ test("playlist jobs annotate tracks that are already in the library", async () =
     path: "/library/Owned Artist/Owned Album/Owned Track.flac",
     available: true,
   });
+  const retaggedTrack = libraryStore.upsertLibraryTrack({
+    identityKey: "retagged-playlist-track",
+    title: "Retagged Track",
+    artistName: "   ",
+  });
+  libraryStore.linkLibraryAlbumTrack({
+    albumId: ownedAlbum.id,
+    trackId: retaggedTrack.id,
+    trackNumber: 2,
+  });
+  const retaggedPath = "/library/Owned Artist/Owned Album/Retagged Track.flac";
+  libraryStore.upsertLibraryMediaFile({
+    trackId: retaggedTrack.id,
+    albumId: ownedAlbum.id,
+    source: "aurral",
+    path: retaggedPath,
+    available: true,
+  });
   const root = path.join(isolatedState.baseDir, "featured-library");
   await fs.mkdir(root, { recursive: true });
   await fs.writeFile(path.join(root, "01.flac"), "featured audio");
@@ -192,12 +210,14 @@ test("playlist jobs annotate tracks that are already in the library", async () =
         },
       }),
   });
-  playlistWithJobs(playlistId, [
+  const jobIds = playlistWithJobs(playlistId, [
     { artistName: "Owned Artist", trackName: "Owned Track", trackMbid: "owned-mbid" },
     { artistName: "Owned Artist", trackName: "Featured Track" },
     { artistName: "Owned Artist feat. Guest", trackName: "Featured Track" },
+    { artistName: "Old Artist", trackName: "Old Track" },
     { artistName: "Missing Artist", trackName: "Missing Track", trackMbid: "missing-mbid" },
   ]);
+  downloadTracker.setDone(jobIds[3]!, retaggedPath, "Old Album");
 
   const response = await fetch(`${baseUrl}/jobs/${playlistId}`);
   const payload: ListedJob[] = await response.json();
@@ -209,6 +229,7 @@ test("playlist jobs annotate tracks that are already in the library", async () =
       ["Owned Artist", "Owned Track", true],
       ["Owned Artist", "Featured Track", true],
       ["Owned Artist feat. Guest", "Featured Track", true],
+      ["Owned Artist", "Retagged Track", true],
       ["Missing Artist", "Missing Track", false],
     ],
   );
@@ -880,11 +901,12 @@ test("search all stays within the requesting user's playlist access", async () =
     assert.equal(downloadTracker.getJob(jobId)?.status, "pending");
     assert.equal(downloadTracker.getJob(otherJobId)?.status, "failed");
 
+    const enqueue = vi.spyOn(systemTaskQueue, "enqueue").mockReturnValue(1);
     const upgradeResponse = await fetch(`${baseUrl}/quality-upgrades`, { method: "POST" });
-    const upgradePayload = await upgradeResponse.json();
-    assert.equal(upgradeResponse.status, 200, JSON.stringify(upgradePayload));
-    assert.equal(upgradePayload.queued, 1);
-    assert.equal(upgradePayload.playlistCount, 1);
+    assert.equal(upgradeResponse.status, 202, await upgradeResponse.text());
+    const upgradePayload = requireFixture(enqueue.mock.calls[0]?.[0]);
+    enqueue.mockRestore();
+    assert.equal(await processSystemTask(upgradePayload), 1);
     const queuedUpgrade = downloadTracker
       .getAll()
       .find((job) => job.upgradeForJobId === ownedUpgradeId);

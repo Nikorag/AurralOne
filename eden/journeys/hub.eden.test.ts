@@ -60,7 +60,7 @@ test.skipIf(!has("hub"))(
 
     const pending = v.parse(status, await listener.post("/hub-link"));
     assert.equal(pending.state, "pending");
-    const code = pending.state === "pending" ? pending.code.replace("-", "") : "";
+    const code = pending.code.replace("-", "");
 
     const aurralOrg = browser(hub);
     const start = await aurralOrg.send(`${hub}/account/sign-in/eden?code=${code}`);
@@ -71,9 +71,9 @@ test.skipIf(!has("hub"))(
     assert.match(await handlePage.text(), /Pick a handle/);
 
     const confirm = await aurralOrg.post("/account/handle", { handle: "grace_eden", code });
-    assert.match(await confirm.text(), /Link Aurral user listener to @grace_eden\?/);
+    assert.match(await confirm.text(), /Link local account listener to @grace_eden\?/);
     const account = await aurralOrg.post("/link", { code });
-    assert.match(await account.text(), /Aurral user listener/);
+    assert.match(await account.text(), /Linked local accounts[\s\S]*listener/);
 
     assert.deepEqual(v.parse(status, await listener.get("/hub-link")), {
       state: "linked",

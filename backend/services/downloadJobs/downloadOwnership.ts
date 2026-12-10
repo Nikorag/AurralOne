@@ -6,8 +6,10 @@ import type { JobsRow, DownloadJobsRow, SettingsRow } from "../../db/rows.ts";
 import { flowPlaylistConfig } from "../playlists/flowPlaylistConfig.ts";
 import {
   beginDownloadAttempt,
+  cancelDownloadJob,
   getActiveDownloadAttemptId,
   isDownloadJobCancelled,
+  setActiveDownloadAttemptId,
 } from "./downloadCancellation.ts";
 import { buildTrackDestination } from "../downloadPaths.ts";
 import { sanitizePathPart } from "../downloadUtils.ts";
@@ -97,20 +99,27 @@ function payloadJobId(payload: OwnedPayload) {
   return jobId;
 }
 
+function payloadMatchesCurrentJob(
+  payload: OwnedPayload,
+  job: OwnedJob | null,
+  attempt: string | null,
+) {
+  return Boolean(
+    job &&
+    !isDownloadJobCancelled(job.id) &&
+    payload.playlistId === job.playlistId &&
+    Number(payload.playlistGeneration || 0) === job.playlistGeneration &&
+    (payload.downloadAttemptId || null) === attempt,
+  );
+}
+
 export function resolveTransferredDownloadPayload<Payload extends OwnedPayload>(original: Payload) {
   let payload = original;
   for (let index = 0; index < 64; index++) {
     const jobId = payloadJobId(payload);
     const job = currentJob(jobId);
     const attempt = job ? getActiveDownloadAttemptId(job.id) : null;
-    if (
-      job &&
-      !isDownloadJobCancelled(job.id) &&
-      payload.playlistId === job.playlistId &&
-      Number(payload.playlistGeneration || 0) === job.playlistGeneration &&
-      (payload.downloadAttemptId || null) === attempt
-    )
-      return payload;
+    if (payloadMatchesCurrentJob(payload, job, attempt)) return payload;
     const transfer = readTransfers(jobId).findLast(
       (entry) =>
         entry.fromPlaylistId === payload.playlistId &&
@@ -141,7 +150,7 @@ export async function withDownloadPayloadMutation<Payload extends OwnedPayload, 
   payload: Payload,
   operation: (current: Payload) => T | Promise<T>,
 ) {
-  while (true) {
+  for (;;) {
     const owners = payloadOwners(resolveTransferredDownloadPayload(payload));
     const result = await withDownloadStepLock(owners, async () => {
       const current = resolveTransferredDownloadPayload(payload);
@@ -202,8 +211,8 @@ function recordTransfer(
       trackNumber: to.trackNumber,
       discNumber: to.discNumber,
       albumTrackCount: to.albumTrackCount,
-      albumTrackTitles: to.albumTrackTitles || [],
-      artistAliases: to.artistAliases || [],
+      albumTrackTitles: to.albumTrackTitles,
+      artistAliases: to.artistAliases,
     },
   };
   transfers.push(transfer);
@@ -231,6 +240,22 @@ function recordTransfer(
   );
 }
 
+function isValidAlbumLeaderPeer(
+  from: OwnedJob | null,
+  peer: OwnedJob | null,
+  peerId: string,
+): from is OwnedJob {
+  return Boolean(
+    from &&
+    peer &&
+    from.requestGroupId &&
+    from.requestGroupId === peer.requestGroupId &&
+    from.albumMbid === peer.albumMbid &&
+    peer.status === "downloading" &&
+    !downloadTracker.isSlskdDispatched(peerId),
+  );
+}
+
 export function replaceAlbumDownloadLeaderInTransaction(
   jobId: string,
   peerId: string,
@@ -240,19 +265,11 @@ export function replaceAlbumDownloadLeaderInTransaction(
     throw new Error("Album leadership must change inside the membership transaction");
   const from = currentJob(jobId);
   const peer = currentJob(peerId);
-  if (
-    !from ||
-    !peer ||
-    !from.requestGroupId ||
-    from.requestGroupId !== peer.requestGroupId ||
-    from.albumMbid !== peer.albumMbid ||
-    peer.status !== "downloading" ||
-    downloadTracker.isSlskdDispatched(peerId)
-  )
+  if (!isValidAlbumLeaderPeer(from, peer, peerId) || !peer)
     throw new Error("No held album peer can take over this download");
   const previousAttempt = getActiveDownloadAttemptId(jobId);
   const attempt = previousAttempt || beginDownloadAttempt(jobId);
-  saveSettingStmt.run(`activeDownloadAttempt:${peerId}`, JSON.stringify(attempt));
+  setActiveDownloadAttemptId(peerId, attempt);
   const columns: (keyof DownloadJobsRow)[] = [
     "download_source",
     "download_client",
@@ -268,14 +285,13 @@ export function replaceAlbumDownloadLeaderInTransaction(
   ];
   const row = db
     .prepare<[string], DownloadJobsRow>("SELECT * FROM download_jobs WHERE id = ?")
-    .get(jobId)!;
+    .get(jobId);
+  if (!row) throw new Error("No held album peer can take over this download");
   db.prepare(
     `UPDATE download_jobs SET ${columns.map((column) => `${column} = ?`).join(", ")} WHERE id = ?`,
   ).run(...columns.map((column) => row[column]), peerId);
   recordTransfer(from, peer, previousAttempt, attempt);
-  db.prepare(
-    "INSERT OR IGNORE INTO download_job_cancellations (job_id, cancelled_at) VALUES (?, ?)",
-  ).run(jobId, Date.now());
+  if (retainCancelled) cancelDownloadJob(jobId);
   if (!retainCancelled) db.prepare("DELETE FROM download_jobs WHERE id = ?").run(jobId);
   return {
     fromJobId: jobId,

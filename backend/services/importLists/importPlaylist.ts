@@ -11,6 +11,7 @@ import {
   validateYoutubePlaylistId,
   youtubeMusicPlaylistClient,
 } from "./youtubeMusicPlaylists.ts";
+import { requestMediaWorker, shouldOffloadMedia } from "../mediaWorkerClient.ts";
 import { getDeezerPlaylist } from "./deezerPlaylists.ts";
 import { importAurralPlaylist } from "../discovery/aurralPlaylists.ts";
 import { normalizeImportSource } from "../playlists/flowPlaylistConfig.ts";
@@ -25,6 +26,9 @@ import {
   type NativeImportProvider,
 } from "../../../lib/importProviders.ts";
 import { playlistOperationQueue } from "../playlists/playlistOperationQueue.ts";
+import { importIdentityKey } from "../playlists/importIdentity.ts";
+import { playlistOperationQueue as playlistOperationJobs } from "../jobs/queues.ts";
+import { parseJobPayload } from "../jobs/queue.ts";
 import { logger } from "../logger.ts";
 import { pluginImportList } from "../plugins/pluginImportList.ts";
 
@@ -119,8 +123,15 @@ const nativeImportLists = {
     },
   },
   "youtube-music-playlist": {
-    fetch: ({ externalId, forceRefresh = false }) =>
-      youtubeMusicPlaylistClient.getPlaylist(youtubePlaylistId(externalId), { forceRefresh }),
+    fetch: ({ externalId, forceRefresh = false }) => {
+      const id = youtubePlaylistId(externalId);
+      if (shouldOffloadMedia()) {
+        return requestMediaWorker("youtubeMusicPlaylist", [id, forceRefresh], {
+          timeoutMs: 4 * 60_000,
+        });
+      }
+      return youtubeMusicPlaylistClient.getPlaylist(id, { forceRefresh });
+    },
   },
   "deezer-playlist": {
     fetch: async ({ externalId }) => ({
@@ -182,6 +193,20 @@ export function requireImportList(provider: string) {
   throw error;
 }
 
+// Only a synced import records where it came from, so only a synced import can repeat one.
+function importDedupeKey(
+  ownerUserId: number,
+  importSource: ReturnType<typeof normalizeImportSource> | null,
+) {
+  if (!importSource?.externalId) return undefined;
+  return importIdentityKey(ownerUserId, { ...importSource, externalId: importSource.externalId });
+}
+
+function otherQueuedPlaylistId(operationId: number, playlistId: string) {
+  const queued = parseJobPayload(playlistOperationJobs.getJob(operationId)?.payload)?.playlistId;
+  return typeof queued === "string" && queued !== playlistId ? queued : null;
+}
+
 export async function enqueueImportedPlaylist({
   ownerUserId,
   name,
@@ -214,29 +239,46 @@ export async function enqueueImportedPlaylist({
   keepRemovedTracks: boolean;
 }) {
   const safePlaylistId = randomUUID();
-  const importSource = normalizeImportSource({
-    provider,
-    externalId,
-    externalUsername,
-    externalName: externalName || name,
-    artworkUrl,
-    syncEnabled,
-    syncIntervalHours: syncEnabled ? syncIntervalHours : 0,
-    keepRemovedTracks,
-    lastSyncAt: Date.now(),
-    lastSyncTrackCount: tracks.length,
-  });
-  const result = await playlistOperationQueue.enqueuePayload({
-    kind: "static-playlist-create",
-    label: "static-playlist:create",
-    playlistId: safePlaylistId,
-    name,
-    sourceName,
-    description,
-    tracks,
-    ownerUserId,
-    importSource,
-  });
+  const isSynced = syncEnabled && syncIntervalHours > 0;
+  const importSource = isSynced
+    ? normalizeImportSource({
+        provider,
+        externalId,
+        externalUsername,
+        externalName: externalName || name,
+        artworkUrl,
+        syncEnabled: true,
+        syncIntervalHours,
+        keepRemovedTracks,
+        lastSyncAt: Date.now(),
+        lastSyncTrackCount: tracks.length,
+      })
+    : null;
+  const result = await playlistOperationQueue.enqueuePayload(
+    {
+      kind: "static-playlist-create",
+      label: "static-playlist:create",
+      playlistId: safePlaylistId,
+      name,
+      sourceName,
+      description,
+      tracks,
+      ownerUserId,
+      importSource,
+      ...(!importSource && { importProvider: provider }),
+      ...(!importSource && artworkUrl && { artworkUrl }),
+    },
+    { dedupeKey: importDedupeKey(ownerUserId, importSource) },
+  );
+  const queuedPlaylistId = otherQueuedPlaylistId(result.operationId, safePlaylistId);
+  if (queuedPlaylistId) {
+    logger.info("playlist-import", "Playlist import already queued", {
+      provider,
+      playlistId: queuedPlaylistId,
+      operationId: result.operationId,
+    });
+    return { ...result, playlistId: queuedPlaylistId, tracksQueued: 0, alreadyQueued: true };
+  }
   logger.info("playlist-import", "Playlist import queued", {
     provider,
     playlistName: name,
@@ -245,5 +287,10 @@ export async function enqueueImportedPlaylist({
     trackCount: tracks.length,
     ...(sourceStats && { skipped: sourceStats }),
   });
-  return { ...result, playlistId: safePlaylistId, tracksQueued: tracks.length };
+  return {
+    ...result,
+    playlistId: safePlaylistId,
+    tracksQueued: tracks.length,
+    alreadyQueued: false,
+  };
 }

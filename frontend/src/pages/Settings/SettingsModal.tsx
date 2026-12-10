@@ -1,10 +1,22 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentType,
+  type LazyExoticComponent,
+} from "react";
 import { resolveSidebarStageBackdropVariant } from "../../components/SidebarStageBackdrop";
 import { Search } from "../../components/icons";
 import { useAuth } from "../../contexts/AuthContext";
 import { useStorageHealth } from "../../hooks/useStorageHealth";
+import { desktop } from "../../utils/desktop.ts";
 import {
   SETTINGS_GROUPS,
+  normalizeSettingsPath,
   resolveSettingsPath,
   searchSettings,
   visibleSettingsSections,
@@ -13,41 +25,40 @@ import {
 } from "./settingsSections";
 import { SettingsLink, useSettingsRoute } from "../../navigation/settingsRoute";
 import { SettingsScrollContext, SettingsShell } from "./SettingsLayout";
-import { ServerSettingsGate, ServerSettingsProvider } from "./SettingsProviders";
-import { ProfileSection } from "./sections/ProfileSection";
-import { ListeningSection } from "./sections/ListeningSection";
-import { AppearanceSection } from "./sections/AppearanceSection";
-import { SharedLinksSection } from "./sections/SharedLinksSection";
-import { GeneralSection } from "./sections/GeneralSection";
-import { ConnectSection, useConnectNeedsAttention } from "./sections/ConnectSection";
-import { UsersSection } from "./sections/UsersSection";
-import { LibrarySection } from "./sections/LibrarySection";
-import { MonitoringSection } from "./sections/MonitoringSection";
-import { DownloadsSection } from "./sections/DownloadsSection";
-import { DiscoverySection } from "./sections/DiscoverySection";
-import { NotificationsSection } from "./sections/NotificationsSection";
-import { PluginsSection } from "./sections/PluginsSection";
-import { PodcastsSection } from "./sections/PodcastsSection";
-import { StatusSection } from "./sections/StatusSection";
-import { MetadataSection } from "./sections/MetadataSection";
+import {
+  ServerSettingsGate,
+  ServerSettingsProvider,
+  useOptionalServerSettings,
+} from "./SettingsProviders";
+import {
+  isGoogleOAuthConfigured,
+  useConnectNeedsAttention,
+  usePluginsHaveUpdates,
+} from "./settingsIndicators";
 
-const SECTION_COMPONENTS: Record<SettingsSectionId, ComponentType> = {
-  profile: ProfileSection,
-  listening: ListeningSection,
-  appearance: AppearanceSection,
-  "shared-links": SharedLinksSection,
-  general: GeneralSection,
-  connect: ConnectSection,
-  users: UsersSection,
-  library: LibrarySection,
-  monitoring: MonitoringSection,
-  downloads: DownloadsSection,
-  discovery: DiscoverySection,
-  podcasts: PodcastsSection,
-  notifications: NotificationsSection,
-  plugins: PluginsSection,
-  status: StatusSection,
-  metadata: MetadataSection,
+const lazySection = <K extends string>(
+  loader: () => Promise<Record<K, ComponentType>>,
+  exportName: K,
+): LazyExoticComponent<ComponentType> =>
+  lazy(() => loader().then((module) => ({ default: module[exportName] })));
+
+const SECTION_COMPONENTS: Record<SettingsSectionId, LazyExoticComponent<ComponentType>> = {
+  profile: lazySection(() => import("./sections/ProfileSection"), "ProfileSection"),
+  listening: lazySection(() => import("./sections/ListeningSection"), "ListeningSection"),
+  appearance: lazySection(() => import("./sections/AppearanceSection"), "AppearanceSection"),
+  desktop: lazySection(() => import("./sections/DesktopSection"), "DesktopSection"),
+  library: lazySection(() => import("./sections/LibrarySection"), "LibrarySection"),
+  downloads: lazySection(() => import("./sections/DownloadsSection"), "DownloadsSection"),
+  connect: lazySection(() => import("./sections/ConnectSection"), "ConnectSection"),
+  users: lazySection(() => import("./sections/UsersSection"), "UsersSection"),
+  notifications: lazySection(
+    () => import("./sections/NotificationsSection"),
+    "NotificationsSection",
+  ),
+  plugins: lazySection(() => import("./sections/PluginsSection"), "PluginsSection"),
+  podcasts: lazySection(() => import("./sections/PodcastsSection"), "PodcastsSection"),
+  system: lazySection(() => import("./sections/SystemSection"), "SystemSection"),
+  metadata: lazySection(() => import("./sections/MetadataSection"), "MetadataSection"),
 };
 
 const isEditable = (target: EventTarget | null) =>
@@ -55,26 +66,53 @@ const isEditable = (target: EventTarget | null) =>
   (target.isContentEditable || ["INPUT", "SELECT", "TEXTAREA"].includes(target.tagName));
 
 export default function SettingsModal() {
-  const { hasPermission, bootstrap } = useAuth();
+  const { hasPermission } = useAuth();
   const route = useSettingsRoute();
   const isAdmin = hasPermission("accessSettings");
-  const { section } = resolveSettingsPath(route.path, isAdmin);
-  const sections = visibleSettingsSections(isAdmin);
+  const { section } = resolveSettingsPath(route.path, isAdmin, desktop !== null);
+
+  if (isAdmin) {
+    return (
+      <ServerSettingsProvider section={section.id}>
+        <SettingsModalContent isAdmin={isAdmin} section={section} />
+      </ServerSettingsProvider>
+    );
+  }
+  return <SettingsModalContent isAdmin={isAdmin} section={section} />;
+}
+
+function SettingsModalContent({
+  isAdmin,
+  section,
+}: {
+  isAdmin: boolean;
+  section: ReturnType<typeof resolveSettingsPath>["section"];
+}) {
+  const { bootstrap } = useAuth();
+  const serverSettings = useOptionalServerSettings();
+  const route = useSettingsRoute();
+  const sections = visibleSettingsSections(isAdmin, desktop !== null);
   const groups = SETTINGS_GROUPS.filter((group) =>
     sections.some((entry) => entry.group === group.id),
   );
   const { hasFailure: hasStorageFailure } = useStorageHealth({ enabled: isAdmin });
   const connectNeedsAttention = useConnectNeedsAttention({ enabled: isAdmin });
+  const pluginsHaveUpdates = usePluginsHaveUpdates({ enabled: isAdmin });
   const searchRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
+  const googleOAuth = serverSettings?.settingsLoaded
+    ? isGoogleOAuthConfigured(serverSettings.settings.integrations.google)
+    : Boolean(bootstrap?.googleLoginEnabled);
   const results = useMemo(
     () =>
       searchSettings(query, {
         canManageServer: isAdmin,
+        desktop: desktop !== null,
         signInMethods: Boolean(bootstrap?.oidcEnabled || bootstrap?.googleLoginEnabled),
+        googleOAuth,
         sidebarArt: resolveSidebarStageBackdropVariant() !== null,
       }),
-    [query, isAdmin, bootstrap?.oidcEnabled, bootstrap?.googleLoginEnabled],
+    [query, isAdmin, bootstrap?.oidcEnabled, bootstrap?.googleLoginEnabled, googleOAuth],
   );
   const [target, setTarget] = useState<SettingsSearchResult | null>(null);
   const scrolled = useCallback(() => setTarget(null), []);
@@ -86,6 +124,14 @@ export default function SettingsModal() {
     setQuery("");
     setTarget(result.group ? result : null);
   };
+
+  const { open: openSettingsRoute } = route;
+  const normalizedPath = normalizeSettingsPath(route.path);
+  useEffect(() => {
+    if (normalizedPath && route.path && normalizedPath !== route.path) {
+      openSettingsRoute(normalizedPath);
+    }
+  }, [normalizedPath, route.path, openSettingsRoute]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -99,13 +145,16 @@ export default function SettingsModal() {
   }, []);
 
   const Section = SECTION_COMPONENTS[section.id];
-  const pane =
-    section.group === "server" ? (
-      <ServerSettingsGate title={section.label}>
-        <Section />
-      </ServerSettingsGate>
-    ) : (
+  const sectionNode = (
+    <Suspense fallback={null}>
       <Section />
+    </Suspense>
+  );
+  const pane =
+    section.group !== "account" ? (
+      <ServerSettingsGate title={section.label}>{sectionNode}</ServerSettingsGate>
+    ) : (
+      sectionNode
     );
 
   return (
@@ -185,13 +234,17 @@ export default function SettingsModal() {
                         >
                           <Icon aria-hidden="true" />
                           <span>{entry.label}</span>
-                          {"beta" in entry ? <span className="settings-beta">Beta</span> : null}
                           {entry.id === "connect" && connectNeedsAttention ? (
                             <span className="settings-dialog__alert">
-                              <span className="sr-only">Connect needs attention</span>
+                              <span className="sr-only">Aurral Connect needs attention</span>
                             </span>
                           ) : null}
-                          {entry.id === "status" && hasStorageFailure ? (
+                          {entry.id === "plugins" && pluginsHaveUpdates ? (
+                            <span className="settings-dialog__alert settings-dialog__alert--warning">
+                              <span className="sr-only">Plugin updates available</span>
+                            </span>
+                          ) : null}
+                          {entry.id === "system" && hasStorageFailure ? (
                             <span className="settings-dialog__alert">
                               <span className="sr-only">Storage issues</span>
                             </span>
@@ -206,13 +259,7 @@ export default function SettingsModal() {
         </>
       }
     >
-      <SettingsScrollContext.Provider value={scroll}>
-        {isAdmin ? (
-          <ServerSettingsProvider section={section.id}>{pane}</ServerSettingsProvider>
-        ) : (
-          pane
-        )}
-      </SettingsScrollContext.Provider>
+      <SettingsScrollContext.Provider value={scroll}>{pane}</SettingsScrollContext.Provider>
     </SettingsShell>
   );
 }

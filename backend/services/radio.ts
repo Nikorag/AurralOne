@@ -1,9 +1,12 @@
-import { db } from "../config/db-sqlite.ts";
+import { db, getLibraryRevision } from "../config/db-sqlite.ts";
 import type { LibraryArtistsRow } from "../db/rows.ts";
 import * as musicData from "./musicDataSource/index.ts";
 import { isSameArtist, matchesArtistKeys } from "../../lib/artistMatch.ts";
 import { getBlockedArtistKeys } from "./discovery/feedback.ts";
 import { getBlockedTagKeys, hasBlockedTag } from "./discovery/blockedTags.ts";
+import { discoverLinks } from "./discovery/discoverLinks.ts";
+import { pluginRadioTrackIds, radioPlugin } from "./plugins/pluginRadio.ts";
+import type { RequestUser } from "../middleware/requestUser.ts";
 
 export type RadioArtistRef = { id?: string | null; mbid?: string | null; name?: string | null };
 
@@ -15,14 +18,29 @@ export type RadioSeed = {
 
 type SimilarArtist = { mbid: string | null; name: string; match: number };
 
+export type MixCandidate = {
+  trackId: number;
+  artistId: number;
+  albumId: number;
+};
+
+export type RadioFill = "none" | "genre" | "fallback";
+
 type RadioOptions = {
   userId: number | null;
+  user?: RequestUser;
   seed: RadioSeed;
   exclude?: string[];
   limit?: number;
   random?: () => number;
   now?: number;
   similarArtists?: (artist: RadioArtistRef) => Promise<SimilarArtist[]>;
+  fill?: RadioFill;
+  genres?: string[];
+  pad?: boolean;
+  artistCap?: number;
+  albumCap?: number;
+  seedFloor?: number;
 };
 
 type ArtistRow = Pick<LibraryArtistsRow, "id" | "name" | "mbid">;
@@ -30,6 +48,7 @@ type ArtistRow = Pick<LibraryArtistsRow, "id" | "name" | "mbid">;
 type Candidate = {
   trackId: number;
   artistId: number;
+  albumId: number;
   trackKey: string;
   artistKey: string;
 };
@@ -40,9 +59,15 @@ const MAX_SIMILAR_SEEDS = 3;
 const SIMILAR_LIMIT = 50;
 const SIMILAR_TIMEOUT_MS = 2500;
 const MAX_GENRE_ARTISTS = 300;
+const MAX_GENRE_BATCHES = 3;
+const MIN_SIMILAR_ARTISTS = 4;
+const MAIN_GENRE_SHARE = 0.2;
 const RECENT_PLAY_MS = 24 * 60 * 60 * 1000;
 const RECENT_PENALTY = 0.15;
 const FALLBACK_SCORE = 0.05;
+
+const radioSize = (limit: number) =>
+  Math.max(1, Math.min(MAX_LIMIT, Math.floor(limit) || DEFAULT_LIMIT));
 
 const placeholders = (values: readonly unknown[]) => values.map(() => "?").join(",");
 
@@ -58,6 +83,17 @@ const positiveIds = (values: readonly unknown[]) =>
 const defaultSimilarArtists = (artist: RadioArtistRef) =>
   musicData.getSimilarArtists(artist, { limit: SIMILAR_LIMIT });
 
+export function withDiscoverLinks(
+  userId: number | null,
+  source: NonNullable<RadioOptions["similarArtists"]> = defaultSimilarArtists,
+) {
+  const linked = userId ? discoverLinks(userId) : null;
+  return async (artist: RadioArtistRef) => [
+    ...(linked && artist.name ? linked.similarTo(artist.name) : []),
+    ...(await withinBudget(source(artist), [] as SimilarArtist[])),
+  ];
+}
+
 async function withinBudget<T>(work: Promise<T>, fallback: T) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<T>((resolve) => {
@@ -70,7 +106,7 @@ async function withinBudget<T>(work: Promise<T>, fallback: T) {
   }
 }
 
-function resolveSeed(seed: RadioSeed) {
+function resolveSeed(seed: RadioSeed, fill: boolean) {
   const trackRefs = uniqueText(seed.trackIds);
   const albumRefs = uniqueText(seed.albumIds);
   const artistRefs = (seed.artists ?? []).filter(
@@ -132,19 +168,26 @@ function resolveSeed(seed: RadioSeed) {
   const trackIds = [...new Set(seedTracks.map((track) => track.trackId))];
   const albumIds = [...new Set([...seedTracks, ...seedAlbums].map((entry) => entry.albumId))];
   const requestedArtistIds = matchedArtists.map((artist) => artist.id);
+  const artists = artistIds.length
+    ? db
+        .prepare<number[], ArtistRow>(
+          `SELECT id, name, mbid FROM library_artists WHERE id IN (${placeholders(artistIds)})`,
+        )
+        .all(...artistIds)
+    : [];
+  if (!fill) return { artists, external, genres: [], trackIds };
   const genreRows = db
     .prepare<number[], { kind: string; id: number; genre: string }>(
       `SELECT entity_kind AS kind, entity_id AS id, genre_key AS genre FROM library_entity_genres
        WHERE (entity_kind = 'artists' AND entity_id IN (${placeholders(artistIds)}))
           OR (entity_kind = 'albums' AND entity_id IN (${placeholders(albumIds)}))
-          OR (entity_kind = 'albums' AND entity_id IN (
-            SELECT id FROM library_albums WHERE artist_id IN (${placeholders(requestedArtistIds)})))
           OR (entity_kind = 'tracks' AND entity_id IN (${placeholders(trackIds)}))`,
     )
-    .all(...artistIds, ...albumIds, ...requestedArtistIds, ...trackIds);
+    .all(...artistIds, ...albumIds, ...trackIds);
   const tagged = new Set(genreRows.map((row) => `${row.kind}:${row.id}`));
+  const requestedMain = mainGenres(requestedArtistIds);
   const artistTagsFor = new Set([
-    ...requestedArtistIds,
+    ...requestedArtistIds.filter((artistId) => !requestedMain.has(artistId)),
     ...seedTracks
       .filter((track) => !tagged.has(`tracks:${track.trackId}`))
       .filter((track) => !tagged.has(`albums:${track.albumId}`))
@@ -154,19 +197,13 @@ function resolveSeed(seed: RadioSeed) {
       .map((album) => album.artistId),
   ]);
   const genres = [
-    ...new Set(
-      genreRows
+    ...new Set([
+      ...genreRows
         .filter((row) => row.kind !== "artists" || artistTagsFor.has(row.id))
         .map((row) => row.genre),
-    ),
+      ...[...requestedMain.values()].flatMap((main) => [...main]),
+    ]),
   ];
-  const artists = artistIds.length
-    ? db
-        .prepare<number[], ArtistRow>(
-          `SELECT id, name, mbid FROM library_artists WHERE id IN (${placeholders(artistIds)})`,
-        )
-        .all(...artistIds)
-    : [];
 
   return { artists, external, genres, trackIds };
 }
@@ -176,9 +213,7 @@ async function similarArtistScores(
   similarArtists: NonNullable<RadioOptions["similarArtists"]>,
 ) {
   const lists = await Promise.all(
-    seeds
-      .slice(0, MAX_SIMILAR_SEEDS)
-      .map((seed) => withinBudget(similarArtists(seed), [] as SimilarArtist[])),
+    seeds.map((seed) => withinBudget(similarArtists(seed), [] as SimilarArtist[])),
   );
   const similar = lists.flat();
   const mbids = uniqueText(similar.map((artist) => artist.mbid));
@@ -219,9 +254,86 @@ const taggedWith = (kind: string, genres: string[]) =>
   `SELECT entity_id FROM library_entity_genres
    WHERE entity_kind = '${kind}' AND genre_key IN (${placeholders(genres)})`;
 
+// An artist's main genres are the ones on at least MAIN_GENRE_SHARE of its tagged tracks.
+// An artist whose tags are all rarer than that keeps every tag.
+function mainGenres(artistIds: number[]) {
+  const main = new Map<number, Set<string>>();
+  if (!artistIds.length) return main;
+  const rows = db
+    .prepare<number[], { artistId: number; genre: string | null; tracks: number }>(
+      `WITH artist_tracks AS MATERIALIZED (
+         SELECT DISTINCT album.artist_id AS artistId, album.id AS albumId, link.track_id AS trackId
+         FROM library_albums AS album
+         JOIN library_album_tracks AS link ON link.album_id = album.id
+         WHERE album.artist_id IN (${placeholders(artistIds)})
+       ),
+       direct_genres AS MATERIALIZED (
+         SELECT DISTINCT own.artistId, own.trackId, genres.genre_key AS genre
+         FROM artist_tracks AS own
+         JOIN library_entity_genres AS genres
+           ON genres.entity_kind = 'tracks' AND genres.entity_id = own.trackId
+       ),
+       untagged_tracks AS MATERIALIZED (
+         SELECT own.artistId, own.albumId, own.trackId
+         FROM artist_tracks AS own
+         WHERE ${untagged("tracks", "own.trackId")}
+       ),
+       track_genres AS MATERIALIZED (
+         SELECT artistId, trackId, genre FROM direct_genres
+         UNION ALL
+         SELECT artistId, trackId, genre FROM (
+           SELECT own.artistId, own.trackId, genres.genre_key AS genre
+           FROM untagged_tracks AS own
+           JOIN library_entity_genres AS genres
+             ON genres.entity_kind = 'albums' AND genres.entity_id = own.albumId
+           UNION
+           SELECT own.artistId, own.trackId, genres.genre_key
+           FROM untagged_tracks AS own
+           JOIN library_entity_genres AS genres
+             ON genres.entity_kind = 'artists' AND genres.entity_id = own.artistId
+           WHERE ${untagged("albums", "own.albumId")}
+         )
+       )
+       SELECT artistId, genre, COUNT(*) AS tracks FROM track_genres GROUP BY artistId, genre
+       UNION ALL
+       SELECT artistId, NULL, COUNT(DISTINCT trackId) FROM track_genres GROUP BY artistId`,
+    )
+    .all(...artistIds);
+  const taggedTracks = new Map(
+    rows.flatMap((row) => (row.genre === null ? [[row.artistId, row.tracks] as const] : [])),
+  );
+  const all = new Map<number, Set<string>>();
+  for (const { artistId, genre, tracks } of rows) {
+    if (genre === null) continue;
+    all.set(artistId, (all.get(artistId) ?? new Set()).add(genre));
+    if (tracks / (taggedTracks.get(artistId) ?? 1) < MAIN_GENRE_SHARE) continue;
+    main.set(artistId, (main.get(artistId) ?? new Set()).add(genre));
+  }
+  for (const [artistId, genres] of all) if (!main.has(artistId)) main.set(artistId, genres);
+  return main;
+}
+
+const genreArtistScoresCache = new Map<string, Map<number, number>>();
+let genreArtistScoresVersion: number | undefined;
+
+function genreScoreCacheKey(genres: string[]) {
+  if (db.inTransaction) return null;
+  const version = getLibraryRevision();
+  if (version !== genreArtistScoresVersion) {
+    genreArtistScoresCache.clear();
+    genreArtistScoresVersion = version;
+  }
+  return [...genres].sort().join("\u0000");
+}
+
 function genreArtistScores(genres: string[]) {
   const scores = new Map<number, number>();
   if (!genres.length) return scores;
+  const cacheKey = genreScoreCacheKey(genres);
+  if (cacheKey) {
+    const cached = genreArtistScoresCache.get(cacheKey);
+    if (cached) return new Map(cached);
+  }
   const rows = db
     .prepare<unknown[], { artistId: number; overlap: number }>(
       `SELECT artistId, COUNT(*) AS overlap FROM (
@@ -244,11 +356,26 @@ function genreArtistScores(genres: string[]) {
              WHERE album.artist_id = genres.entity_id
                AND ${untagged("albums", "album.id")} AND ${untagged("tracks", "link.track_id")})
        )
-       GROUP BY artistId ORDER BY overlap DESC LIMIT ?`,
+       GROUP BY artistId ORDER BY overlap DESC, artistId`,
     )
-    .all(...genres, ...genres, ...genres, MAX_GENRE_ARTISTS);
-  for (const row of rows) {
-    scores.set(row.artistId, 0.15 + 0.45 * Math.min(1, row.overlap / genres.length));
+    .all(...genres, ...genres, ...genres);
+  const checked = rows.slice(0, MAX_GENRE_ARTISTS * MAX_GENRE_BATCHES);
+  for (
+    let at = 0;
+    at < checked.length && scores.size < MAX_GENRE_ARTISTS;
+    at += MAX_GENRE_ARTISTS
+  ) {
+    const batch = checked.slice(at, at + MAX_GENRE_ARTISTS);
+    const main = mainGenres(batch.map((row) => row.artistId));
+    for (const row of batch) {
+      if (scores.size >= MAX_GENRE_ARTISTS) break;
+      if (![...(main.get(row.artistId) ?? [])].some((genre) => genres.includes(genre))) continue;
+      scores.set(row.artistId, 0.15 + 0.45 * Math.min(1, row.overlap / genres.length));
+    }
+  }
+  if (cacheKey) {
+    if (genreArtistScoresCache.size >= 16) genreArtistScoresCache.clear();
+    genreArtistScoresCache.set(cacheKey, new Map(scores));
   }
   return scores;
 }
@@ -293,6 +420,7 @@ function withoutBlockedArtists(
 }
 
 const CANDIDATE_COLUMNS = `track.id AS trackId, album.artist_id AS artistId,
+  MIN(album.id) AS albumId,
   track.identity_key AS trackKey, artist.identity_key AS artistKey`;
 
 const CANDIDATE_FROM = `
@@ -307,19 +435,28 @@ const CANDIDATE_FROM = `
 
 function candidateTracks(artistIds: number[], wholeCatalogIds: number[], genres: string[]) {
   if (!artistIds.length) return [];
+  const wholeClause = wholeCatalogIds.length
+    ? `album.artist_id IN (${placeholders(wholeCatalogIds)})`
+    : "0";
+  const genreClause = genres.length
+    ? `track.id IN (${taggedWith("tracks", genres)})
+       OR (${untagged("tracks", "track.id")}
+         AND (album.id IN (${taggedWith("albums", genres)})
+           OR (${untagged("albums", "album.id")}
+             AND album.artist_id IN (${taggedWith("artists", genres)}))))`
+    : "0";
   return db
     .prepare<unknown[], Candidate>(
       `SELECT ${CANDIDATE_COLUMNS} ${CANDIDATE_FROM}
          AND album.artist_id IN (${placeholders(artistIds)})
-         AND (album.artist_id IN (${placeholders(wholeCatalogIds)})
-           OR track.id IN (${taggedWith("tracks", genres)})
-           OR (${untagged("tracks", "track.id")}
-             AND (album.id IN (${taggedWith("albums", genres)})
-               OR (${untagged("albums", "album.id")}
-                 AND album.artist_id IN (${taggedWith("artists", genres)})))))
+         AND (${wholeClause} OR ${genreClause})
        GROUP BY track.id`,
     )
-    .all(...artistIds, ...wholeCatalogIds, ...genres, ...genres, ...genres);
+    .all(
+      ...artistIds,
+      ...wholeCatalogIds,
+      ...(genres.length ? [...genres, ...genres, ...genres] : []),
+    );
 }
 
 function fallbackTracks(limit: number, skipArtistIds: Set<number>) {
@@ -372,124 +509,521 @@ function listeningSignals(userId: number | null, now: number) {
   };
 }
 
-function spreadArtists(picks: Candidate[]) {
-  const remaining = [...picks];
-  const ordered: Candidate[] = [];
-  const left = new Map<number, number>();
-  for (const pick of picks) left.set(pick.artistId, (left.get(pick.artistId) ?? 0) + 1);
-  while (remaining.length) {
-    const previous = ordered.at(-1)?.artistId;
-    let index = 0;
-    for (let at = 0; at < remaining.length; at += 1) {
-      const artistId = remaining[at]!.artistId;
-      const best = remaining[index]!.artistId;
-      if (best === previous && artistId !== previous) index = at;
-      else if (artistId !== previous && (left.get(artistId) ?? 0) > (left.get(best) ?? 0)) {
-        index = at;
-      }
+function pickNextSpreadArtistIndex<T extends MixCandidate>(
+  remaining: T[],
+  previousArtistId: number | undefined,
+  left: Map<number, number>,
+) {
+  let index = 0;
+  for (let at = 0; at < remaining.length; at += 1) {
+    const candidate = remaining[at];
+    const currentBest = remaining[index];
+    if (!candidate || !currentBest) continue;
+    const artistId = candidate.artistId;
+    const best = currentBest.artistId;
+    if (best === previousArtistId && artistId !== previousArtistId) {
+      index = at;
+    } else if (artistId !== previousArtistId && (left.get(artistId) ?? 0) > (left.get(best) ?? 0)) {
+      index = at;
     }
+  }
+  return index;
+}
+
+function pickAlternateAlbumIndex<T extends MixCandidate>(
+  remaining: T[],
+  artistId: number,
+  lastAlbum: number | undefined,
+  albumLeft: Map<number, number>,
+) {
+  let fullest = -1;
+  for (let at = 0; at < remaining.length; at += 1) {
+    const pick = remaining[at];
+    if (!pick || pick.artistId !== artistId || pick.albumId === lastAlbum) continue;
+    const best = remaining[fullest];
+    if (!best || (albumLeft.get(pick.albumId) ?? 0) > (albumLeft.get(best.albumId) ?? 0)) {
+      fullest = at;
+    }
+  }
+  return fullest;
+}
+
+function spreadArtists<T extends MixCandidate>(picks: T[]) {
+  const remaining = [...picks];
+  const ordered: T[] = [];
+  const left = new Map<number, number>();
+  const albumLeft = new Map<number, number>();
+  const lastAlbumOf = new Map<number, number>();
+  for (const pick of picks) {
+    left.set(pick.artistId, (left.get(pick.artistId) ?? 0) + 1);
+    albumLeft.set(pick.albumId, (albumLeft.get(pick.albumId) ?? 0) + 1);
+  }
+  while (remaining.length) {
+    let index = pickNextSpreadArtistIndex(remaining, ordered.at(-1)?.artistId, left);
+    const chosen = remaining[index];
+    if (!chosen) break;
+    const fullest = pickAlternateAlbumIndex(
+      remaining,
+      chosen.artistId,
+      lastAlbumOf.get(chosen.artistId),
+      albumLeft,
+    );
+    if (fullest >= 0) index = fullest;
     const [next] = remaining.splice(index, 1);
-    left.set(next!.artistId, (left.get(next!.artistId) ?? 0) - 1);
-    ordered.push(next!);
+    if (!next) break;
+    left.set(next.artistId, (left.get(next.artistId) ?? 0) - 1);
+    albumLeft.set(next.albumId, (albumLeft.get(next.albumId) ?? 0) - 1);
+    lastAlbumOf.set(next.artistId, next.albumId);
+    ordered.push(next);
   }
   return ordered;
 }
 
-function choose(
-  candidates: Candidate[],
-  weightOf: (candidate: Candidate) => number,
-  seedArtistIds: Set<number>,
-  limit: number,
-  random: () => number,
+export type SelectTracksOptions<T extends MixCandidate> = {
+  candidates: T[];
+  weightOf: (candidate: T) => number;
+  limit: number;
+  random: () => number;
+  artistCap?: number;
+  albumCap?: number;
+  seedArtistIds?: Set<number>;
+  seedCap?: number;
+  seedFloor?: number;
+  pad?: boolean;
+};
+
+type SelectionCounts = {
+  perArtist: Map<number, number>;
+  perAlbum: Map<number, number>;
+  seeds: number;
+};
+
+const emptySelectionCounts = (counts?: SelectionCounts): SelectionCounts => ({
+  perArtist: new Map(counts?.perArtist ?? []),
+  perAlbum: new Map(counts?.perAlbum ?? []),
+  seeds: counts?.seeds ?? 0,
+});
+
+const artistCount = (counts: SelectionCounts, artistId: number) =>
+  counts.perArtist.get(artistId) ?? 0;
+const albumCount = (counts: SelectionCounts, albumId: number) => counts.perAlbum.get(albumId) ?? 0;
+
+function selectionCapped(
+  counts: SelectionCounts,
+  candidate: MixCandidate,
+  isSeed: boolean,
+  caps: { artistCap: number; albumCap: number; seedCap: number },
 ) {
-  const ranked = candidates
-    .map((candidate) => ({
-      candidate,
-      key: Math.log(Math.max(random(), Number.EPSILON)) / weightOf(candidate),
-    }))
-    .sort((left, right) => right.key - left.key)
-    .map((entry) => entry.candidate);
-  const seedCap = Math.max(1, Math.ceil(limit / 4));
-  const artistCap = Math.max(2, Math.ceil(limit / 12));
-  const perArtist = new Map<number, number>();
-  let seedCount = 0;
-  const picked: Candidate[] = [];
-  const skipped: Candidate[] = [];
+  return (
+    artistCount(counts, candidate.artistId) >= caps.artistCap ||
+    (isSeed && counts.seeds >= caps.seedCap) ||
+    albumCount(counts, candidate.albumId) >= caps.albumCap
+  );
+}
+
+function recordSelection<T extends MixCandidate>(
+  counts: SelectionCounts,
+  candidate: T,
+  isSeed: boolean,
+) {
+  counts.perArtist.set(candidate.artistId, artistCount(counts, candidate.artistId) + 1);
+  counts.perAlbum.set(candidate.albumId, albumCount(counts, candidate.albumId) + 1);
+  if (isSeed) counts.seeds += 1;
+}
+
+function applySelectionCaps<T extends MixCandidate>(params: {
+  ranked: T[];
+  limit: number;
+  artistCap: number;
+  albumCap: number;
+  seedArtistIds?: Set<number>;
+  seedCap: number;
+  counts?: SelectionCounts;
+}) {
+  const { ranked, limit, artistCap, albumCap, seedArtistIds, seedCap, counts } = params;
+  const tally = emptySelectionCounts(counts);
+  const caps = { artistCap, albumCap, seedCap };
+  const picked: T[] = [];
+  const skipped: T[] = [];
   for (const candidate of ranked) {
     if (picked.length >= limit) break;
-    const isSeed = seedArtistIds.has(candidate.artistId);
-    const count = perArtist.get(candidate.artistId) ?? 0;
-    if (isSeed ? seedCount >= seedCap : count >= artistCap) {
+    const isSeed = seedArtistIds?.has(candidate.artistId) ?? false;
+    if (selectionCapped(tally, candidate, isSeed, caps)) {
       skipped.push(candidate);
       continue;
     }
     picked.push(candidate);
-    perArtist.set(candidate.artistId, count + 1);
-    if (isSeed) seedCount += 1;
+    recordSelection(tally, candidate, isSeed);
   }
-  picked.push(...skipped.slice(0, limit - picked.length));
-  return spreadArtists(picked);
+  return { picked, skipped };
 }
 
-export async function buildRadio({
-  userId,
-  seed,
-  exclude = [],
-  limit = DEFAULT_LIMIT,
-  random = Math.random,
-  now = Date.now(),
-  similarArtists = defaultSimilarArtists,
-}: RadioOptions) {
-  const size = Math.max(1, Math.min(MAX_LIMIT, Math.floor(limit) || DEFAULT_LIMIT));
-  const resolved = resolveSeed(seed);
-  if (!resolved.artists.length && !resolved.external.length) return [];
+function takeSeedCandidate<T extends MixCandidate>(params: {
+  queue: T[];
+  counts: SelectionCounts;
+  albumCap: number;
+}) {
+  const { queue, counts, albumCap } = params;
+  const at = queue.findIndex((candidate) => albumCount(counts, candidate.albumId) < albumCap);
+  if (at < 0) return null;
+  const [candidate] = queue.splice(at, 1);
+  return candidate ?? null;
+}
+
+function fillSeedRound<T extends MixCandidate>(params: {
+  queues: Map<number, T[]>;
+  picked: T[];
+  counts: SelectionCounts;
+  floor: number;
+  artistCap: number;
+  albumCap: number;
+}) {
+  const { queues, picked, counts, floor, artistCap, albumCap } = params;
+  let taken = false;
+  for (const [artistId, queue] of queues) {
+    if (picked.length >= floor) break;
+    if (artistCount(counts, artistId) >= artistCap) continue;
+    const candidate = takeSeedCandidate({ queue, counts, albumCap });
+    if (!candidate) continue;
+    picked.push(candidate);
+    recordSelection(counts, candidate, true);
+    taken = true;
+  }
+  return taken;
+}
+
+// A named artist should not be crowded out of a mix by the size of its own
+// catalog: reserve room for the seed artists, spread evenly across them, before
+// the rest of the pool competes for what is left.
+function reserveSeedTracks<T extends MixCandidate>(params: {
+  ranked: T[];
+  seedArtistIds: Set<number>;
+  floor: number;
+  artistCap: number;
+  albumCap: number;
+}) {
+  const { ranked, seedArtistIds, floor, artistCap, albumCap } = params;
+  const queues = new Map<number, T[]>();
+  for (const candidate of ranked) {
+    if (!seedArtistIds.has(candidate.artistId)) continue;
+    const queue = queues.get(candidate.artistId);
+    if (queue) queue.push(candidate);
+    else queues.set(candidate.artistId, [candidate]);
+  }
+  const counts = emptySelectionCounts();
+  const picked: T[] = [];
+  while (
+    picked.length < floor &&
+    fillSeedRound({ queues, picked, counts, floor, artistCap, albumCap })
+  );
+  return { picked, counts };
+}
+
+export function selectTracks<T extends MixCandidate>({
+  candidates,
+  weightOf,
+  limit,
+  random,
+  artistCap = Math.max(2, Math.ceil(limit / 12)),
+  albumCap = Math.min(artistCap, Math.max(2, Math.ceil(limit / 16))),
+  seedArtistIds,
+  seedCap = Math.max(1, Math.ceil(limit / 4)),
+  seedFloor = 0,
+  pad = false,
+}: SelectTracksOptions<T>) {
+  const ranked = candidates
+    .map((candidate) => ({
+      candidate,
+      key:
+        Math.log(Math.max(random(), Number.EPSILON)) /
+        Math.max(weightOf(candidate), Number.EPSILON),
+    }))
+    .sort((left, right) => right.key - left.key)
+    .map((entry) => entry.candidate);
+  const floor = seedArtistIds ? Math.min(seedFloor, seedCap, limit) : 0;
+  const reserved: { picked: T[]; counts?: SelectionCounts } =
+    floor > 0 && seedArtistIds
+      ? reserveSeedTracks({ ranked, seedArtistIds, floor, artistCap, albumCap })
+      : { picked: [] };
+  const reservedIds = new Set(reserved.picked.map((candidate) => candidate.trackId));
+  const { picked, skipped } = applySelectionCaps({
+    ranked: ranked.filter((candidate) => !reservedIds.has(candidate.trackId)),
+    limit: Math.max(0, limit - reserved.picked.length),
+    artistCap,
+    albumCap,
+    seedArtistIds,
+    seedCap,
+    counts: reserved.counts,
+  });
+  const chosen = [...reserved.picked, ...picked];
+  if (pad) chosen.push(...skipped.slice(0, limit - chosen.length));
+  return spreadArtists(chosen);
+}
+
+function resolveSingleTrackPluginSeed(options: RadioOptions) {
+  const { userId, user, seed } = options;
+  if (userId == null || !user || uniqueText(seed.albumIds).length || seed.artists?.length) {
+    return null;
+  }
+  const plugin = radioPlugin();
+  if (!plugin) return null;
+  const resolved = resolveSeed(seed, false);
+  const [seedTrackId, ...otherSeedTracks] = resolved.trackIds;
+  if (seedTrackId === undefined || otherSeedTracks.length) return null;
+  return { userId, user, plugin, resolved, seedTrackId };
+}
+
+async function pluginRadio(options: RadioOptions) {
+  const setup = resolveSingleTrackPluginSeed(options);
+  if (!setup) return null;
+  const { userId, user, plugin, resolved, seedTrackId } = setup;
+  const size = radioSize(options.limit ?? DEFAULT_LIMIT);
+  const answer = await withinBudget(pluginRadioTrackIds(plugin, user, seedTrackId, size), null);
+  if (!answer) return null;
+  const excluded = new Set([...positiveIds(options.exclude ?? []), seedTrackId]);
+  const wanted = [...new Set(answer)].filter((trackId) => !excluded.has(trackId));
+  const playable = db
+    .prepare<number[], Candidate>(
+      `SELECT ${CANDIDATE_COLUMNS} ${CANDIDATE_FROM}
+         AND track.id IN (${placeholders(wanted)})
+       GROUP BY track.id`,
+    )
+    .all(...wanted);
+  const artistOf = new Map(playable.map((track) => [track.trackId, track.artistId]));
   const seedArtistIds = new Set(resolved.artists.map((artist) => artist.id));
-  const similarSeeds: RadioArtistRef[] = [
-    ...resolved.artists.map((artist) => ({ mbid: artist.mbid, name: artist.name })),
-    ...resolved.external,
-  ];
+  const blocked = withoutBlockedArtists(
+    new Map(playable.map((track) => [track.artistId, 1])),
+    seedArtistIds,
+    userId,
+  );
+  const trackIds = wanted
+    .filter((trackId) => {
+      const artistId = artistOf.get(trackId);
+      return artistId !== undefined && !blocked.has(artistId);
+    })
+    .slice(0, size);
+  return trackIds.length >= Math.ceil(size / 2) ? trackIds : null;
+}
 
-  const scores = genreArtistScores(resolved.genres);
-  const similar = await similarArtistScores(similarSeeds, similarArtists);
-  for (const [artistId, score] of similar) {
-    scores.set(artistId, Math.max(scores.get(artistId) ?? 0, score));
+export async function buildRadio(options: RadioOptions) {
+  return (await pluginRadio(options)) ?? (await radioPicks(options)).map((pick) => pick.trackId);
+}
+
+function appendFallbackRadioTracks(params: {
+  pool: Candidate[];
+  scores: Map<number, number>;
+  excluded: Set<number>;
+  blocked: Set<number>;
+  genreOnly: number[];
+  seedArtistIds: Set<number>;
+  userId: number | null | undefined;
+  size: number;
+}) {
+  const { pool, scores, excluded, blocked, genreOnly, seedArtistIds, userId, size } = params;
+  const known = new Set(pool.map((candidate) => candidate.trackId));
+  for (const candidate of fallbackTracks(size * 4, new Set([...blocked, ...genreOnly]))) {
+    if (excluded.has(candidate.trackId) || known.has(candidate.trackId)) continue;
+    if (!scores.has(candidate.artistId)) scores.set(candidate.artistId, FALLBACK_SCORE);
+    known.add(candidate.trackId);
+    pool.push(candidate);
   }
-  for (const artistId of seedArtistIds) scores.set(artistId, 1);
-  const blocked = withoutBlockedArtists(scores, seedArtistIds, userId);
+  withoutBlockedArtists(scores, seedArtistIds, userId ?? null);
+}
 
-  const excluded = new Set([...positiveIds(exclude), ...resolved.trackIds]);
+function sampleArtistIds(artistIds: number[], maxCount: number, random: () => number) {
+  if (artistIds.length <= maxCount) return artistIds;
+  const copy = [...artistIds];
+  for (let i = 0; i < maxCount; i += 1) {
+    const j = i + Math.floor(random() * (copy.length - i));
+    const tmp = copy[i];
+    copy[i] = copy[j] ?? copy[i] ?? 0;
+    if (tmp !== undefined) copy[j] = tmp;
+  }
+  return copy.slice(0, maxCount);
+}
+
+function buildRadioCandidatePool(params: {
+  scores: Map<number, number>;
+  similar: Map<number, number>;
+  seedArtistIds: Set<number>;
+  seedGenres: string[];
+  excluded: Set<number>;
+  blocked: Set<number>;
+  fill: NonNullable<RadioOptions["fill"]>;
+  userId: number | null | undefined;
+  size: number;
+  random: () => number;
+}) {
+  const {
+    scores,
+    similar,
+    seedArtistIds,
+    seedGenres,
+    excluded,
+    blocked,
+    fill,
+    userId,
+    size,
+    random,
+  } = params;
   const wholeCatalog = (artistId: number) => seedArtistIds.has(artistId) || similar.has(artistId);
+  const wholeCatalogIds = [...scores.keys()].filter(wholeCatalog);
   const genreOnly = [...scores.keys()].filter((artistId) => !wholeCatalog(artistId));
-  const pool = candidateTracks(
-    [...scores.keys()],
-    [...scores.keys()].filter(wholeCatalog),
-    resolved.genres,
-  ).filter((candidate) => !excluded.has(candidate.trackId));
-  if (pool.length < size * 2) {
-    const known = new Set(pool.map((candidate) => candidate.trackId));
-    for (const candidate of fallbackTracks(size * 4, new Set([...blocked, ...genreOnly]))) {
-      if (excluded.has(candidate.trackId) || known.has(candidate.trackId)) continue;
-      if (!scores.has(candidate.artistId)) scores.set(candidate.artistId, FALLBACK_SCORE);
-      known.add(candidate.trackId);
-      pool.push(candidate);
-    }
-    withoutBlockedArtists(scores, seedArtistIds, userId);
+  const fromSimilar = wholeCatalogIds.length
+    ? candidateTracks(wholeCatalogIds, wholeCatalogIds, seedGenres).filter(
+        (candidate) => !excluded.has(candidate.trackId),
+      )
+    : [];
+  const playableSimilar = new Set(
+    fromSimilar
+      .map((candidate) => candidate.artistId)
+      .filter((artistId) => !seedArtistIds.has(artistId)),
+  );
+  const connected = playableSimilar.size >= MIN_SIMILAR_ARTISTS && fromSimilar.length >= size;
+  if (connected) {
+    for (const artistId of genreOnly) scores.delete(artistId);
+    return fromSimilar.filter((candidate) => scores.has(candidate.artistId));
   }
-  const candidates = pool.filter((candidate) => scores.has(candidate.artistId));
+  const sampledGenreIds = sampleArtistIds(genreOnly, Math.max(size * 2, 60), random);
+  const fromGenre = sampledGenreIds.length
+    ? candidateTracks(sampledGenreIds, [], seedGenres).filter(
+        (candidate) => !excluded.has(candidate.trackId),
+      )
+    : [];
+  const pool = [...fromSimilar, ...fromGenre];
+  if (fill === "fallback" && pool.length < size * 2) {
+    appendFallbackRadioTracks({
+      pool,
+      scores,
+      excluded,
+      blocked,
+      genreOnly,
+      seedArtistIds,
+      userId,
+      size,
+    });
+  }
+  return pool.filter((candidate) => scores.has(candidate.artistId));
+}
 
+function buildRadioWeightFunction(
+  candidates: Candidate[],
+  scores: Map<number, number>,
+  userId: number | null | undefined,
+  now: number,
+) {
   const tracksPerArtist = new Map<number, number>();
   for (const candidate of candidates) {
     tracksPerArtist.set(candidate.artistId, (tracksPerArtist.get(candidate.artistId) ?? 0) + 1);
   }
-  const signals = listeningSignals(userId, now);
-  const weightOf = (candidate: Candidate) =>
+  const signals = listeningSignals(userId ?? null, now);
+  return (candidate: Candidate) =>
     ((scores.get(candidate.artistId) ?? FALLBACK_SCORE) *
       (signals.songs.has(candidate.trackKey) ? 2 : 1) *
       (signals.artists.has(candidate.artistKey) ? 1.5 : 1) *
       (signals.recent.has(candidate.trackId) ? RECENT_PENALTY : 1)) /
     Math.sqrt(tracksPerArtist.get(candidate.artistId) ?? 1);
+}
 
-  return choose(candidates, weightOf, seedArtistIds, size, random).map(
-    (candidate) => candidate.trackId,
+async function computeRadioArtistScores(params: {
+  useGenres: boolean;
+  seedGenres: string[];
+  resolved: ReturnType<typeof resolveSeed>;
+  seedArtistIds: Set<number>;
+  fill: NonNullable<RadioOptions["fill"]>;
+  similarArtists: NonNullable<RadioOptions["similarArtists"]>;
+  userId: number | null | undefined;
+}) {
+  const { useGenres, seedGenres, resolved, seedArtistIds, fill, similarArtists, userId } = params;
+  const similarSeeds: RadioArtistRef[] = [
+    ...resolved.artists.map((artist) => ({ mbid: artist.mbid, name: artist.name })),
+    ...resolved.external,
+  ];
+  const scores = useGenres ? genreArtistScores(seedGenres) : new Map<number, number>();
+  const similar = await similarArtistScores(
+    fill === "fallback" ? similarSeeds.slice(0, MAX_SIMILAR_SEEDS) : similarSeeds,
+    similarArtists,
   );
+  for (const [artistId, score] of similar) {
+    scores.set(artistId, Math.max(scores.get(artistId) ?? 0, score));
+  }
+  for (const artistId of seedArtistIds) scores.set(artistId, 1);
+  const blocked = withoutBlockedArtists(scores, seedArtistIds, userId ?? null);
+  return { scores, similar, blocked };
+}
+
+function normalizeRadioOptions(options: RadioOptions) {
+  return {
+    userId: options.userId,
+    seed: options.seed,
+    exclude: options.exclude ?? [],
+    limit: options.limit ?? DEFAULT_LIMIT,
+    random: options.random ?? Math.random,
+    now: options.now ?? Date.now(),
+    similarArtists: options.similarArtists ?? withDiscoverLinks(options.userId),
+    fill: options.fill ?? "fallback",
+    genres: options.genres,
+    pad: options.pad ?? true,
+    artistCap: options.artistCap,
+    albumCap: options.albumCap,
+    seedFloor: options.seedFloor,
+  };
+}
+
+export async function radioPicks(options: RadioOptions) {
+  const {
+    userId,
+    seed,
+    exclude,
+    limit,
+    random,
+    now,
+    similarArtists,
+    fill,
+    genres,
+    pad,
+    artistCap,
+    albumCap,
+    seedFloor,
+  } = normalizeRadioOptions(options);
+  const size = radioSize(limit);
+  const useGenres = fill !== "none";
+  const resolved = resolveSeed(seed, useGenres && !genres);
+  if (!resolved.artists.length && !resolved.external.length) return [];
+  const seedGenres = useGenres ? (genres ?? resolved.genres) : [];
+  const seedArtistIds = new Set(resolved.artists.map((artist) => artist.id));
+  const { scores, similar, blocked } = await computeRadioArtistScores({
+    useGenres,
+    seedGenres,
+    resolved,
+    seedArtistIds,
+    fill,
+    similarArtists,
+    userId,
+  });
+  const excluded = new Set([...positiveIds(exclude), ...resolved.trackIds]);
+  const candidates = buildRadioCandidatePool({
+    scores,
+    similar,
+    seedArtistIds,
+    seedGenres,
+    excluded,
+    blocked,
+    fill,
+    userId,
+    size,
+    random,
+  });
+
+  return selectTracks({
+    candidates,
+    weightOf: buildRadioWeightFunction(candidates, scores, userId, now),
+    limit: size,
+    random,
+    seedArtistIds,
+    pad,
+    artistCap,
+    albumCap,
+    seedFloor,
+  });
 }

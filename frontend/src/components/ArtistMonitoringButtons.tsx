@@ -1,9 +1,14 @@
-import { useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useState, type ReactNode } from "react";
 import { skipToken, useQuery } from "@tanstack/react-query";
 import { parseResponse, type InferResponseType } from "hono/client";
 import { Eye, MoreVertical, Plus, SlidersHorizontal } from "./icons";
-import { ArtistMonitoringRulesDialog } from "./ArtistMonitoringRulesDialog";
 import { DotLoader } from "./DotLoader";
+
+const ArtistMonitoringRulesDialog = lazy(() =>
+  import("./ArtistMonitoringRulesDialog").then((module) => ({
+    default: module.ArtistMonitoringRulesDialog,
+  })),
+);
 import { LibraryItemMenu } from "./LibraryItemMenu";
 import Tooltip from "./Tooltip";
 import { useToast } from "../contexts/ToastContext";
@@ -53,18 +58,19 @@ const optimisticState = (existing: MonitoringData | undefined, request: Monitori
   };
 };
 
-export function useArtistMonitoring({
-  mbid,
-  artistName = "",
-  canChange = false,
-  canAdd = false,
-  onChanged = null,
-}: UseArtistMonitoringOptions) {
+const canMonitorArtist = (state: MonitoringData | null, canChange: boolean, canAdd: boolean) => {
+  if (!state) return false;
+  return state.added ? canChange : canAdd;
+};
+
+const inFlightArtistMbids = new Set<string>();
+
+export function useArtistMonitoring(options: UseArtistMonitoringOptions) {
+  const { mbid, artistName = "", canChange = false, canAdd = false, onChanged = null } = options;
   const { isArtistDownloading } = useActiveDownloads();
   const { showSuccess, showError } = useToast();
   const [pending, setPending] = useState(false);
   const [rulesOpen, setRulesOpen] = useState(false);
-  const pendingRef = useRef(false);
   const monitoringQuery = useQuery({
     queryKey: queryKeys.artistMonitoring(mbid),
     queryFn: mbid
@@ -83,11 +89,11 @@ export function useArtistMonitoring({
   const name = artistName || "this artist";
 
   const choose = async (request: MonitoringRequest) => {
-    if (!mbid || pendingRef.current) return false;
+    if (!mbid || inFlightArtistMbids.has(mbid)) return false;
     if (isUnchanged(state, request)) return true;
     const queryKey = queryKeys.artistMonitoring(mbid);
     const adding = state?.added === false;
-    pendingRef.current = true;
+    inFlightArtistMbids.add(mbid);
     setPending(true);
     await queryClient.cancelQueries({ queryKey });
     const previous = queryClient.getQueryData(queryKey);
@@ -109,7 +115,7 @@ export function useArtistMonitoring({
       );
       return false;
     } finally {
-      pendingRef.current = false;
+      inFlightArtistMbids.delete(mbid);
       setPending(false);
       void queryClient.invalidateQueries({ queryKey });
     }
@@ -121,7 +127,7 @@ export function useArtistMonitoring({
     return null;
   })();
 
-  const canMonitor = state ? (state.added ? canChange : canAdd) : false;
+  const canMonitor = canMonitorArtist(state, canChange, canAdd);
 
   return {
     pending,
@@ -138,20 +144,23 @@ export function useArtistMonitoring({
           item.id === "monitor:rules" ? { ...item, icon: SlidersHorizontal } : item,
         )
       : [],
-    dialog: mbid ? (
-      <ArtistMonitoringRulesDialog
-        open={rulesOpen}
-        mbid={mbid}
-        artistName={name}
-        state={state}
-        saving={pending}
-        onClose={() => setRulesOpen(false)}
-        onError={showError}
-        onSave={async (monitoring) => {
-          if (await choose({ monitoring })) setRulesOpen(false);
-        }}
-      />
-    ) : null,
+    dialog:
+      mbid && rulesOpen ? (
+        <Suspense fallback={null}>
+          <ArtistMonitoringRulesDialog
+            open={rulesOpen}
+            mbid={mbid}
+            artistName={name}
+            state={state}
+            saving={pending}
+            onClose={() => setRulesOpen(false)}
+            onError={showError}
+            onSave={async (monitoring) => {
+              if (await choose({ monitoring })) setRulesOpen(false);
+            }}
+          />
+        </Suspense>
+      ) : null,
   };
 }
 

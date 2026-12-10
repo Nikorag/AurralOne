@@ -1,6 +1,12 @@
+import { isRecord } from "../../lib/isRecord.ts";
 import { buildCustomArtworkUrl, getCustomArtworkMap } from "./customArtworkService.ts";
 import { buildLibraryArtworkUrl, getLibraryArtworkVersions } from "./libraryArtwork.ts";
-import type { getLibrary, getLibraryPage, LibraryArtist } from "./libraryQueryService.ts";
+import type {
+  getLibrary,
+  getLibraryHome,
+  getLibraryPage,
+  LibraryArtist,
+} from "./libraryQueryService.ts";
 
 const isFilesystemPathKey = (key: string) => key.toLowerCase().endsWith("path");
 
@@ -35,10 +41,59 @@ const publicEntity = <T extends { identityKey: string }>(
     ? { ...entity, userFavorite: favoriteKeys.has(`${kind}:${entity.identityKey}`) }
     : { ...entity };
 
-const withoutLidarrFields = <M extends Record<string, unknown>>(metadata: M) => {
-  const { foreignArtistId, foreignAlbumId, foreignTrackId, monitorNewItems, ...rest } = metadata;
-  return rest;
+function stripNestedArray(items: unknown[]): unknown[] {
+  let next: unknown[] | null = null;
+  for (let i = 0; i < items.length; i += 1) {
+    const cleaned = stripNestedPaths(items[i]);
+    if (cleaned !== items[i]) {
+      next ??= [...items];
+      next[i] = cleaned;
+    }
+  }
+  return next ?? items;
+}
+
+function stripNestedPaths(value: unknown): unknown {
+  if (Array.isArray(value)) return stripNestedArray(value);
+  if (!isRecord(value)) return value;
+  let next: Record<string, unknown> | null = null;
+  for (const key of Object.keys(value)) {
+    if (isFilesystemPathKey(key)) {
+      next ??= { ...value };
+      delete next[key];
+      continue;
+    }
+    const entry = value[key];
+    if (entry && typeof entry === "object") {
+      const cleaned = stripNestedPaths(entry);
+      if (cleaned !== entry) {
+        next ??= { ...value };
+        next[key] = cleaned;
+      }
+    }
+  }
+  return next ?? value;
+}
+
+const withoutPathKeys = (metadata: Record<string, unknown>) => {
+  const cleaned = stripNestedPaths(metadata);
+  return isRecord(cleaned) ? cleaned : metadata;
 };
+
+const withoutLidarrFields = (metadata: Record<string, unknown>) => {
+  const {
+    foreignArtistId: _foreignArtistId,
+    foreignAlbumId: _foreignAlbumId,
+    foreignTrackId: _foreignTrackId,
+    monitorNewItems: _monitorNewItems,
+    path: _path,
+    ...rest
+  } = metadata;
+  return withoutPathKeys(rest);
+};
+
+const publicTrackFiles = (files: LibraryCollections["tracks"][number]["files"]) =>
+  files.map(({ path: _path, ...rest }) => rest);
 
 const summaryMetadata = <M extends Record<string, unknown>>(metadata: M | null) => {
   if (!metadata) return null;
@@ -111,6 +166,7 @@ export function buildPublicLibrary(
     tracks: library.tracks.map((track) => {
       const item = {
         ...publicEntity("song", track, favoriteKeys),
+        files: publicTrackFiles(track.files),
         metadata: track.metadata && withoutLidarrFields(track.metadata),
       };
       const customArtwork = trackArtwork.get(String(track.id));
@@ -129,25 +185,48 @@ export function toPublicLibrary(
   library: LibraryCollections,
   favoriteKeys: Set<string> | null = null,
 ) {
-  return stripFilesystemPaths(buildPublicLibrary(library, favoriteKeys));
+  return buildPublicLibrary(library, favoriteKeys);
 }
 
 export function toPublicLibraryPage(page: LibraryPage, favoriteKeys: Set<string> | null = null) {
   const collections = toPublicLibrary(page, favoriteKeys);
-  const stripped = stripFilesystemPaths(page);
-  switch (stripped.kind) {
+  const base = {
+    page: page.page,
+    pageSize: page.pageSize,
+    total: page.total,
+    hasMore: page.hasMore,
+    genres: page.genres,
+  };
+  switch (page.kind) {
     case "artists":
-      return { ...stripped, ...collections, items: collections.artists };
+      return { ...base, kind: page.kind, ...collections, items: collections.artists };
     case "albums":
-      return { ...stripped, ...collections, items: collections.albums };
+      return { ...base, kind: page.kind, ...collections, items: collections.albums };
     case "tracks":
-      return { ...stripped, ...collections, items: collections.tracks };
+      return { ...base, kind: page.kind, ...collections, items: collections.tracks };
     case "genres":
-      return { ...stripped, ...collections, items: stripped.items };
+      return { ...base, kind: page.kind, ...collections, items: page.items };
   }
+}
+
+export function toPublicLibraryHome(home: LibraryHome, favoriteKeys: Set<string> | null = null) {
+  const collections = toPublicLibrary(
+    { artists: home.artists, albums: home.albums, tracks: [] },
+    favoriteKeys,
+  );
+  return {
+    rails: home.rails,
+    artists: collections.artists,
+    albums: collections.albums,
+    genres: home.genres,
+    total: home.total,
+    trackTotal: home.trackTotal,
+    hasItems: home.hasItems,
+  };
 }
 
 type LibraryCollections = Pick<ReturnType<typeof getLibrary>, "albums" | "tracks"> & {
   artists: LibraryArtist[];
 };
 type LibraryPage = ReturnType<typeof getLibraryPage>;
+type LibraryHome = ReturnType<typeof getLibraryHome>;

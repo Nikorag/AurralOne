@@ -8,7 +8,15 @@ import {
   useOutletContext,
 } from "react-router";
 import { RouterProvider } from "react-router/dom";
-import { useState, useEffect, Suspense, lazy, useRef, type ReactNode } from "react";
+import {
+  useState,
+  useEffect,
+  Suspense,
+  lazy,
+  useRef,
+  type ComponentType,
+  type ReactNode,
+} from "react";
 import Layout from "./components/Layout";
 import { parseResponse } from "hono/client";
 import { healthClient } from "./utils/api/clients/health.ts";
@@ -17,29 +25,40 @@ import { getAppBasePath } from "./utils/basePath.ts";
 import { DISCOVERY_MANUAL_REFRESH_KEY } from "./utils/discoverRecentNavigation.ts";
 import { ToastProvider, useToast } from "./contexts/ToastContext";
 import { AuthProvider, useAuth } from "./contexts/AuthContext";
+import { AurralAccountProvider } from "./contexts/AurralAccountContext";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { queryClient, queryKeys } from "./queryClient";
 import { DiscoverRecentProvider } from "./contexts/DiscoverRecentProvider";
 import { AudioQueueProvider } from "./contexts/AudioQueueProvider";
+import { LoungeProvider } from "./contexts/LoungeContext";
 import { PodcastPlayerProvider } from "./contexts/PodcastPlayerProvider";
 import { ShareProvider } from "./contexts/ShareContext";
 import { AlertTriangle, XCircle } from "./components/icons";
-import ReloadPrompt from "./components/ReloadPrompt";
-import ThemeSync from "./components/ThemeSync";
-import UpdateIndicator from "./components/UpdateIndicator";
-import SpotifyReconnectNotice from "./components/SpotifyReconnectNotice";
-import StarPrompt from "./components/StarPrompt";
 import { DotLoader } from "./components/DotLoader";
-import { SkeletonPageTitle } from "./components/Skeletons";
 import { useDiscoveryStatus } from "./hooks/useDiscoveryStatus";
 import { useWebSocketChannel } from "./hooks/useWebSocket";
+import { refetchActiveDownloads } from "./hooks/useActiveDownloads.ts";
+import { handleScanMessage } from "./utils/libraryScanRefresh.ts";
 import { usePluginActionResults } from "./hooks/usePluginActions.ts";
 import { buildActivityPath, DEFAULT_ACTIVITY_VIEW } from "./navigation/activityNavConfig";
-import { routeModules } from "./navigation/routeModules.ts";
+import { routeModules, type TrackedModule } from "./navigation/routeModules.ts";
 import { LegacyAlbumRedirect } from "./navigation/albumRoute.tsx";
 import { getBootstrapPollIntervalMs } from "./utils/requestScheduling.ts";
 import { useLanternPreview, useWrappedSeason } from "./hooks/useWrapped.ts";
+import { useAfterPaint } from "./hooks/useAfterPaint.ts";
 import { HOSTED } from "./utils/server.ts";
+
+function eagerLazy<Props extends object>(
+  loader: TrackedModule<{ default: ComponentType<Props> }>,
+): ComponentType<Props> {
+  const LazyComponent = lazy(loader);
+  const EagerRoute: ComponentType<Props> = (props) => {
+    const Resolved = loader.getResolved()?.default;
+    return Resolved ? <Resolved {...props} /> : <LazyComponent {...props} />;
+  };
+  EagerRoute.displayName = "EagerRoute";
+  return EagerRoute;
+}
 
 function ActivityRootRedirect() {
   return <Navigate to={buildActivityPath(DEFAULT_ACTIVITY_VIEW)} replace />;
@@ -49,42 +68,55 @@ const Login = lazy(() => import("./pages/Login"));
 const SsoComplete = lazy(() => import("./pages/SsoComplete"));
 const Onboarding = lazy(() => import("./pages/Onboarding"));
 const Welcome = lazy(() => import("./pages/Welcome"));
-const SearchResultsPage = lazy(routeModules.search);
-const PodcastsPage = lazy(routeModules.podcasts);
-const PodcastLibraryPage = lazy(routeModules.podcastLibrary);
-const PodcastHistoryPage = lazy(routeModules.podcastHistory);
-const PodcastSearchPage = lazy(routeModules.podcastSearch);
-const PodcastCategoryPage = lazy(routeModules.podcastCategory);
-const PodcastDetailPage = lazy(routeModules.podcast);
-const DiscoverPage = lazy(routeModules.discover);
-const ShowsPage = lazy(routeModules.shows);
-const LibraryPage = lazy(routeModules.library);
-const WrappedPage = lazy(routeModules.wrapped);
-const FriendPage = lazy(routeModules.friend);
-const PersonPage = lazy(routeModules.person);
+const SearchResultsPage = eagerLazy(routeModules.search);
+const PodcastsPage = eagerLazy(routeModules.podcasts);
+const PodcastLibraryPage = eagerLazy(routeModules.podcastLibrary);
+const PodcastHistoryPage = eagerLazy(routeModules.podcastHistory);
+const PodcastSearchPage = eagerLazy(routeModules.podcastSearch);
+const PodcastCategoryPage = eagerLazy(routeModules.podcastCategory);
+const PodcastDetailPage = eagerLazy(routeModules.podcast);
+const DiscoverPage = eagerLazy(routeModules.discover);
+const ShowsPage = eagerLazy(routeModules.shows);
+const LibraryPage = eagerLazy(routeModules.library);
+const WrappedPage = eagerLazy(routeModules.wrapped);
+const FriendPage = eagerLazy(routeModules.friend);
+const PersonPage = eagerLazy(routeModules.person);
 const WrappedAnnouncement = lazy(() => import("./components/WrappedAnnouncement.tsx"));
 const LidarrConversionReport = lazy(() => import("./components/LidarrConversionReport.tsx"));
-const ArtistDetailsPage = lazy(routeModules.artist);
-const ArtistReleaseListPage = lazy(routeModules.artistReleases);
-const AlbumPage = lazy(routeModules.album);
-const ActivityPage = lazy(routeModules.activity);
-const PlaylistsPage = lazy(routeModules.playlists);
-const PlaylistDetailPage = lazy(routeModules.playlist);
-const FlowsPage = lazy(routeModules.flows);
-const FlowDetailPage = lazy(routeModules.flow);
-const PlaylistRedirect = lazy(routeModules.playlistRedirect);
-const DiscoverPlaylistsPage = lazy(routeModules.discoverPlaylists);
-const DiscoverPlaylistCategoryPage = lazy(routeModules.discoverPlaylistCategory);
-const RecommendedPage = lazy(routeModules.recommended);
-const TrendingPage = lazy(routeModules.trending);
-const TrendingGenrePage = lazy(routeModules.trendingGenre);
-const BrowsePlaylistDetailPage = lazy(routeModules.browsePlaylist);
-const NewsPage = lazy(routeModules.news);
-const ReleasesPage = lazy(routeModules.releases);
-const ResolveLinkPage = lazy(routeModules.resolveLink);
-const ShareImportPage = lazy(routeModules.shareImport);
+const ReloadPrompt = lazy(() => import("./components/ReloadPrompt"));
+const ThemeSync = lazy(() => import("./components/ThemeSync"));
+const UpdateIndicator = lazy(() => import("./components/UpdateIndicator"));
+const SpotifyReconnectNotice = lazy(() => import("./components/SpotifyReconnectNotice"));
+const ServerVersionBanner = lazy(() => import("./components/ServerVersionBanner"));
+const StarPrompt = lazy(() => import("./components/StarPrompt"));
+const ArtistDetailsPage = eagerLazy(routeModules.artist);
+const ArtistReleaseListPage = eagerLazy(routeModules.artistReleases);
+const AlbumPage = eagerLazy(routeModules.album);
+const LabelPage = eagerLazy(routeModules.label);
+const ActivityPage = eagerLazy(routeModules.activity);
+const PlaylistsPage = eagerLazy(routeModules.playlists);
+const PlaylistDetailPage = eagerLazy(routeModules.playlist);
+const FlowsPage = eagerLazy(routeModules.flows);
+const FlowDetailPage = eagerLazy(routeModules.flow);
+const PlaylistRedirect = eagerLazy(routeModules.playlistRedirect);
+const DiscoverPlaylistsPage = eagerLazy(routeModules.discoverPlaylists);
+const DiscoverPlaylistCategoryPage = eagerLazy(routeModules.discoverPlaylistCategory);
+const RecommendedPage = eagerLazy(routeModules.recommended);
+const TrendingPage = eagerLazy(routeModules.trending);
+const TrendingGenrePage = eagerLazy(routeModules.trendingGenre);
+const BrowsePlaylistDetailPage = eagerLazy(routeModules.browsePlaylist);
+const NewsPage = eagerLazy(routeModules.news);
+const ReleasesPage = eagerLazy(routeModules.releases);
+const ResolveLinkPage = eagerLazy(routeModules.resolveLink);
+const ShareImportPage = eagerLazy(routeModules.shareImport);
 
-const PageLoader = () => <SkeletonPageTitle label="Loading page" />;
+const PageLoader = () => (
+  <div className="skeleton-status" role="status" aria-label="Loading page">
+    <h1 className="page-title">
+      <span className="skeleton skeleton-text" style={{ width: "5em" }} aria-hidden="true" />
+    </h1>
+  </div>
+);
 
 const ScreenLoader = () => (
   <div className="app-loading app-loading--screen">
@@ -142,9 +174,28 @@ function AppContent() {
   const { isAuthenticated, bootstrap, refreshAuth, user } = useAuth();
   const { showSuccess, showError } = useToast();
 
+  const afterPaint = useAfterPaint();
   const { status: discoveryStatus, isConnected: appSocketConnected } = useDiscoveryStatus({
-    enabled: isAuthenticated,
+    enabled: isAuthenticated && afterPaint,
   });
+  const { isConnected: librarySocketConnected } = useWebSocketChannel(
+    "library",
+    (message) => {
+      handleScanMessage(message);
+      if (message.type === "library_downloads_changed") {
+        refetchActiveDownloads();
+        void queryClient.invalidateQueries({ queryKey: queryKeys.labelPrefix });
+      }
+    },
+    { enabled: isAuthenticated },
+  );
+  const wasLibrarySocketConnectedRef = useRef(librarySocketConnected);
+  useEffect(() => {
+    if (!wasLibrarySocketConnectedRef.current && librarySocketConnected) {
+      refetchActiveDownloads();
+    }
+    wasLibrarySocketConnectedRef.current = librarySocketConnected;
+  }, [librarySocketConnected]);
   useWebSocketChannel(
     "discovery",
     (message) => {
@@ -171,10 +222,11 @@ function AppContent() {
     setHealthIssue(null);
   };
 
-  useEffect(() => {
-    if (!bootstrap) return;
+  const [prevBootstrap, setPrevBootstrap] = useState<BootstrapPayload | null>(null);
+  if (bootstrap && prevBootstrap !== bootstrap) {
+    setPrevBootstrap(bootstrap);
     applyBootstrapHealth(bootstrap);
-  }, [bootstrap]);
+  }
 
   useEffect(() => {
     const checkApiHealth = async () => {
@@ -224,12 +276,45 @@ function AppContent() {
     };
   }, [appSocketConnected, isAuthenticated, refreshAuth]);
 
-  return <Outlet context={{ healthIssue, isHealthy, rootFolderConfigured }} />;
+  return (
+    <AurralAccountProvider>
+      <Outlet context={{ healthIssue, isHealthy, rootFolderConfigured }} />
+    </AurralAccountProvider>
+  );
+}
+
+function ProtectedLayoutBanners({
+  afterPaint,
+  wrappedSeason,
+  lidarrConversion,
+}: {
+  afterPaint: boolean;
+  wrappedSeason: boolean;
+  lidarrConversion: boolean;
+}) {
+  return (
+    <>
+      {afterPaint ? (
+        <Suspense fallback={null}>
+          {HOSTED ? <ServerVersionBanner /> : null}
+          <SpotifyReconnectNotice />
+          <StarPrompt />
+          {wrappedSeason ? <WrappedAnnouncement /> : null}
+        </Suspense>
+      ) : null}
+      {lidarrConversion && (
+        <Suspense fallback={null}>
+          <LidarrConversionReport />
+        </Suspense>
+      )}
+    </>
+  );
 }
 
 function ProtectedLayout() {
   useLanternPreview();
   usePluginActionResults();
+  const afterPaint = useAfterPaint();
   const wrappedSeason = useWrappedSeason();
   const { healthIssue, isHealthy, rootFolderConfigured } = useOutletContext<AppOutletContext>();
   const { user, bootstrap } = useAuth();
@@ -237,19 +322,20 @@ function ProtectedLayout() {
   return (
     <DiscoverRecentProvider>
       <PlaylistBulkActionsProvider>
-        <Layout headerActions={<UpdateIndicator visible={!user || user.role === "admin"} />}>
-          <SpotifyReconnectNotice />
-          <StarPrompt />
-          {wrappedSeason && (
-            <Suspense fallback={null}>
-              <WrappedAnnouncement />
-            </Suspense>
-          )}
-          {bootstrap?.lidarrConversion && (
-            <Suspense fallback={null}>
-              <LidarrConversionReport />
-            </Suspense>
-          )}
+        <Layout
+          headerActions={
+            afterPaint ? (
+              <Suspense fallback={null}>
+                <UpdateIndicator visible={!user || user.role === "admin"} />
+              </Suspense>
+            ) : null
+          }
+        >
+          <ProtectedLayoutBanners
+            afterPaint={afterPaint}
+            wrappedSeason={Boolean(wrappedSeason)}
+            lidarrConversion={Boolean(bootstrap?.lidarrConversion)}
+          />
           {healthIssue === "degraded" && (
             <div className="app-status-banner app-status-banner--warning">
               <AlertTriangle className="app-status-banner__icon app-status-banner__icon--warning" />
@@ -379,6 +465,11 @@ const appRoutes = createRoutesFromElements(
         <Route path="/podcasts/search" element={<PodcastSearchPage />} />
         <Route path="/podcasts/category/:category" element={<PodcastCategoryPage />} />
         <Route path="/podcasts/:id" element={<PodcastDetailPage />} />
+        <Route path="/podcasts/library" element={<PodcastLibraryPage />} />
+        <Route path="/podcasts/history" element={<PodcastHistoryPage />} />
+        <Route path="/podcasts/search" element={<PodcastSearchPage />} />
+        <Route path="/podcasts/category/:category" element={<PodcastCategoryPage />} />
+        <Route path="/podcasts/:id" element={<PodcastDetailPage />} />
         <Route path="/activity" element={<ActivityRootRedirect />} />
         <Route path="/activity/:view" element={<ActivityPage />} />
         <Route path="/artist/:mbid/albums" element={<ArtistReleaseListPage mode="releases" />} />
@@ -388,6 +479,7 @@ const appRoutes = createRoutesFromElements(
           element={<ArtistReleaseListPage mode="appearsOn" />}
         />
         <Route path="/artist/:mbid" element={<ArtistDetailsPage />} />
+        <Route path="/label/:mbid" element={<LabelPage />} />
         <Route path="/wrapped" element={<WrappedPage />} />
         <Route path="/friends/:handle" element={<FriendPage />} />
         <Route path="/people/:username" element={<PersonPage />} />
@@ -405,19 +497,31 @@ const appRoutes = createRoutesFromElements(
 
 const appRouter = createBrowserRouter(appRoutes, { basename: getAppBasePath() });
 
+function DeferredAppChrome() {
+  const afterPaint = useAfterPaint();
+  if (!afterPaint) return null;
+  return (
+    <Suspense fallback={null}>
+      <ThemeSync />
+      {!HOSTED && <ReloadPrompt />}
+    </Suspense>
+  );
+}
+
 function App() {
   return (
     <QueryClientProvider client={queryClient}>
       <ToastProvider>
         <AuthProvider>
           <AudioQueueProvider>
-            <PodcastPlayerProvider>
-              <ShareProvider>
-                <RouterProvider router={appRouter} />
-                <ThemeSync />
-                {!HOSTED && <ReloadPrompt />}
-              </ShareProvider>
-            </PodcastPlayerProvider>
+            <LoungeProvider>
+              <PodcastPlayerProvider>
+                <ShareProvider>
+                  <RouterProvider router={appRouter} />
+                  <DeferredAppChrome />
+                </ShareProvider>
+              </PodcastPlayerProvider>
+            </LoungeProvider>
           </AudioQueueProvider>
         </AuthProvider>
       </ToastProvider>

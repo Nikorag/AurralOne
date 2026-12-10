@@ -1,31 +1,10 @@
 import { Pause, Play, Shuffle } from "./icons";
-import type { ReactNode } from "react";
-import { skipToken, useQuery } from "@tanstack/react-query";
-import { useArtworkWash } from "../utils/imageColors";
+import { lazy, Suspense, useState, type ReactNode } from "react";
 import TooltipButton from "./TooltipButton";
+import { useAfterPaint } from "../hooks/useAfterPaint.ts";
 import { useSharedArtworkStyle } from "../navigation/viewTransitions.ts";
-import { getArtistCover } from "../utils/api/endpoints/artists.ts";
-import { queryKeys } from "../queryClient.ts";
 
-export function useCollectionTint(src: string | null | undefined) {
-  const wash = useArtworkWash(src || null);
-  return wash ? `light-dark(${wash.light}, ${wash.dark})` : null;
-}
-
-export function useArtistTint(
-  image: string | null | undefined,
-  mbid: string | null | undefined,
-  name: string | null | undefined,
-) {
-  const lookupMbid = image ? null : mbid;
-  const { data } = useQuery({
-    queryKey: queryKeys.artistCover(lookupMbid),
-    queryFn: lookupMbid ? () => getArtistCover(lookupMbid, name) : skipToken,
-    staleTime: Infinity,
-  });
-  const covers = data?.images ?? [];
-  return useCollectionTint(image || (covers.find((cover) => cover.front) ?? covers[0])?.image);
-}
+const ArtworkTint = lazy(() => import("./ArtworkTint.tsx"));
 
 export function CollectionPage({
   tintSrc,
@@ -36,12 +15,18 @@ export function CollectionPage({
   className?: string;
   children?: ReactNode;
 }) {
-  const tint = useCollectionTint(tintSrc);
+  const afterPaint = useAfterPaint();
+  const [tint, setTint] = useState<string | null>(null);
   return (
     <div
       className={`library-page native-library-page collection-page${className ? ` ${className}` : ""}`}
-      style={tint ? { "--collection-tint": tint } : undefined}
+      style={tintSrc && tint ? { "--collection-tint": tint } : undefined}
     >
+      {afterPaint && tintSrc ? (
+        <Suspense fallback={null}>
+          <ArtworkTint src={tintSrc} onTint={setTint} />
+        </Suspense>
+      ) : null}
       <div className="native-library-content">
         <div className="native-library-detail">{children}</div>
       </div>
@@ -119,6 +104,12 @@ export function CollectionHeader({
   const artworkStyle = useSharedArtworkStyle();
   const Title = embedded ? "h2" : "h1";
   const coverProps = embedded ? { "data-artwork": "" } : { style: artworkStyle };
+  const subtitleNode =
+    typeof subtitle === "string" ? (
+      <p className="collection-header__description">{subtitle}</p>
+    ) : (
+      subtitle && <div className="collection-header__subtitle">{subtitle}</div>
+    );
   return (
     <header
       className={`native-library-detail__hero collection-header${embedded ? " collection-header--embedded" : ""}`}
@@ -130,11 +121,7 @@ export function CollectionHeader({
       </div>
       <div className="native-library-detail__body">
         <Title className="collection-header__title">{title}</Title>
-        {typeof subtitle === "string" ? (
-          <p className="collection-header__description">{subtitle}</p>
-        ) : subtitle ? (
-          <div className="collection-header__subtitle">{subtitle}</div>
-        ) : null}
+        {subtitleNode}
         {meta ? <p className="native-library-detail__meta">{meta}</p> : null}
         {status}
         {actions ? <div className="native-library-detail__actions">{actions}</div> : null}

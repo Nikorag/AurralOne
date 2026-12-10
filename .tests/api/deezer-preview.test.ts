@@ -175,11 +175,38 @@ test("a track found by artist and title plays its Deezer preview for a signed-in
   assert.deepEqual(requests, ["https://api.deezer.com/search", "https://api.deezer.com/track/13"]);
 });
 
+test("a preview request with a duration plays the copy of that length or none", async () => {
+  const short = signedLink("15", Date.now());
+  const full = signedLink("16", Date.now());
+  const requests = stubDeezer({
+    "https://api.deezer.com/search": () => ({
+      data: [
+        { id: 15, title: "Slow Tide", duration: 180, artist: { name: "Harbour" }, preview: short },
+        { id: 16, title: "Slow Tide", duration: 242, artist: { name: "Harbour" }, preview: full },
+      ],
+    }),
+    "https://api.deezer.com/track/16": () => ({ id: 16, title: "Slow Tide", preview: full }),
+  });
+  const user = userOps.createUser("lengthchecker", "password-hash");
+  assert.ok(user);
+  const path = `/api/deezer/preview?artist=Harbour&track=Slow+Tide&token=${createSession(user.id).token}`;
+
+  const played = await requestPreview(`${path}&durationMs=242000`);
+  assert.equal(played.status, 302);
+  assert.equal(played.headers.get("location"), full);
+  assert.equal((await requestPreview(`${path}&durationMs=300000`)).status, 404);
+  assert.equal((await requestPreview(`${path}&durationMs=abc`)).status, 400);
+  assert.equal((await requestPreview(`${path}&durationMs=0`)).status, 400);
+  assert.deepEqual(requests, ["https://api.deezer.com/search", "https://api.deezer.com/track/16"]);
+});
+
 test("a friend's cover is looked up by name once, and a miss isn't asked again", async () => {
   const cover = "https://cdn-images.dzcdn.net/images/cover/abc/1000x1000-000000-80-0-0.jpg";
   const albumMbid = "11111111-1111-4111-8111-111111111111";
   const catalogueCover =
     "https://coverartarchive.org/release/22222222-2222-4222-8222-222222222222/front";
+  const soundtrackCover =
+    "https://cdn-images.dzcdn.net/images/cover/def/1000x1000-000000-80-0-0.jpg";
   const requests = stubDeezer({
     [`https://data.aurral.org/v1/album/${albumMbid}`]: () => ({
       id: albumMbid,
@@ -190,6 +217,22 @@ test("a friend's cover is looked up by name once, and a miss isn't asked again",
       data: [{ id: 1, title: "In Rainbows", artist: { name: "Radiohead" }, cover_xl: cover }],
     }),
     "https://data.aurral.org/v1/search/artist": () => ({ artists: [] }),
+    "https://api.deezer.com/search/track": () => ({
+      data: [
+        {
+          id: 2,
+          title: "Overtown Lights",
+          artist: { name: "Stanley Clarke" },
+          album: { title: "Grand Theft Auto VI: The Album", cover_xl: soundtrackCover },
+        },
+        {
+          id: 3,
+          title: "雪 2026",
+          artist: { name: "Bruno Wen-li" },
+          album: { title: "冬 2026", cover_xl: cover },
+        },
+      ],
+    }),
   });
   const user = userOps.createUser("friend", "password-hash");
   assert.ok(user);
@@ -209,10 +252,22 @@ test("a friend's cover is looked up by name once, and a miss isn't asked again",
   const identified = await art(`artist=Radiohead&album=In+Rainbows&mbid=${albumMbid}`);
   assert.equal(identified.status, 302);
   assert.notEqual(identified.headers.get("location"), cover);
+  const soundtrack = await art(
+    "artist=Stanley+Clarke%2C+Robert+Glasper&album=Grand+Theft+Auto+VI%3A+The+Album&track=Overtown+Lights",
+  );
+  assert.equal(soundtrack.headers.get("location"), soundtrackCover);
+  assert.equal(
+    (await art("artist=Bruno+Wen-li&album=%E5%A4%8F+2026&track=%E5%A4%9C+2026")).status,
+    404,
+  );
   assert.deepEqual(requests, [
     "https://api.deezer.com/search/album",
     "https://data.aurral.org/v1/search/artist",
     `https://data.aurral.org/v1/album/${albumMbid}`,
+    "https://api.deezer.com/search/album",
+    "https://api.deezer.com/search/track",
+    "https://api.deezer.com/search/album",
+    "https://api.deezer.com/search/track",
   ]);
 });
 

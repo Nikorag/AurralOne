@@ -1,11 +1,19 @@
 import { useCallback, useState } from "react";
 import { useQuery, type UseQueryResult } from "@tanstack/react-query";
-import { playlistStatusQueryOptions } from "../queryOptions.ts";
+import { playlistStatusQueryOptions } from "../utils/playlistOrderQuery.ts";
 import { useToast } from "../contexts/ToastContext";
 import { useAuth } from "../contexts/AuthContext";
 import { queryClient, queryKeys } from "../queryClient.ts";
 import type { PlaylistStatus, StaticPlaylist } from "../utils/playlistStats.ts";
 import { asApiError, type ApiError } from "../utils/api/core.ts";
+
+function extractPlaylistLoadError(err: unknown) {
+  const failure = asApiError(err);
+  const data = failure?.response?.data;
+  const body = typeof data === "object" && data ? data : undefined;
+  const bodyError = typeof body?.error === "string" ? body.error : undefined;
+  return body?.message || bodyError || failure?.message || "Failed to load playlists";
+}
 
 export function useStaticPlaylists() {
   const { showError } = useToast();
@@ -33,14 +41,9 @@ export function useStaticPlaylists() {
     setPlaylistsError("");
     try {
       const { data } = await refetch({ throwOnError: true });
-      const playlists = Array.isArray(data?.staticPlaylists) ? data.staticPlaylists : [];
-      return playlists;
+      return Array.isArray(data?.staticPlaylists) ? data.staticPlaylists : [];
     } catch (err) {
-      const failure = asApiError(err);
-      const data = failure?.response?.data;
-      const body = typeof data === "object" && data ? data : undefined;
-      const bodyError = typeof body?.error === "string" ? body.error : undefined;
-      const message = body?.message || bodyError || failure?.message || "Failed to load playlists";
+      const message = extractPlaylistLoadError(err);
       setPlaylistsError(message);
       showError(message);
       return null;

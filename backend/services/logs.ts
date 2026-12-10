@@ -13,7 +13,6 @@ import {
   type LogQuery,
   type StoredLogEntry,
 } from "./logFile.ts";
-import { watchEventLoop } from "./eventLoopWatch.ts";
 import { recordLog, refreshDebugLogging, startLogSink, type LogLevel } from "./logger.ts";
 import { isRunningInDocker } from "./runtimeInfo.ts";
 
@@ -65,7 +64,6 @@ export function startMainLogging() {
   process.on("exit", writer.flush);
   startLogSink(writer.append, { debugEnabled: isDebugLoggingOn });
   logOutgoingFailures();
-  watchEventLoop();
 }
 
 export function startWorkerLogging() {
@@ -76,7 +74,6 @@ export function startWorkerLogging() {
     { debugEnabled: isDebugLoggingOn },
   );
   logOutgoingFailures();
-  watchEventLoop();
 }
 
 export const queryLogs = (query: LogQuery) => readLogEntries(LOG_DIR, query);
@@ -86,7 +83,7 @@ export const listLogProblems = (since: number) =>
 
 function enabledIntegrations() {
   const names = new Set(
-    Object.entries(dbOps.getSettings().integrations ?? {})
+    Object.entries(dbOps.getSettings().integrations)
       .filter(([, service]) => {
         if (!service || typeof service !== "object") return false;
         const enabled: unknown = Reflect.get(service, "enabled");

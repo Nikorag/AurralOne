@@ -16,7 +16,6 @@ export const integrationCoverage = {
   ytdlp: { by: "core" },
   ticketmaster: { by: "core" },
   metadata: { by: "core" },
-  musicbrainz: { by: "core" },
   general: { by: "core" },
   transmission: { missing: "Eden has no Transmission stand-in yet" },
   jellyfinScan: { missing: "Eden has no Jellyfin stand-in yet" },

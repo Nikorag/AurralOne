@@ -9,14 +9,17 @@ import {
   getAlbumByMbid,
 } from "../../backend/services/providers/metadataProvider.ts";
 import { clearReleaseManifests } from "../../backend/services/releaseResolver.ts";
+import { clearDeezerCaches } from "../../backend/services/apiClients/deezer.ts";
 import { pickResolvedDurationMs } from "../../backend/services/providers/metadataRanking.ts";
+import { VARIOUS_ARTISTS_MBID } from "../../lib/artistCredit.ts";
 import { toNormalizedTrack } from "../../backend/services/providers/metadataMappers.ts";
 
-const [isolatedState, { dbOps }, { resolveTrackSearchContext }] = await setupIsolatedBackend(
-  "track-search-context",
-  () => import("../../backend/db/helpers/index.ts"),
-  () => import("../../backend/services/downloadJobs/trackSearchContext.ts"),
-);
+const [isolatedState, { dbOps }, { resolveTrackSearchContext, pickDeezerTrackLength }] =
+  await setupIsolatedBackend(
+    "track-search-context",
+    () => import("../../backend/db/helpers/index.ts"),
+    () => import("../../backend/services/downloadJobs/trackSearchContext.ts"),
+  );
 
 // Metadata's rate limit runs on fake time that moves to each next timer. The
 // rate limit remembers that time between tests, so the clock never goes back.
@@ -630,6 +633,221 @@ test("a track that names no album takes the album its song is on, when that albu
   assert.equal(unlisted.trackMbid, null);
 });
 
+test("a track that names no album takes the release it came out on, not the hits album that carries it later", async (t) => {
+  const artist = artistEntry("calvin-harris", "Calvin Harris feat. Rihanna");
+  const release = (albumId: string, albumTitle: string) => ({
+    recordingId: `recording-${albumId}`,
+    title: "This Is What You Came For",
+    artistId: artist.id,
+    artistName: artist.name,
+    albumId,
+    albumTitle,
+  });
+  const fetched: string[] = [];
+  stubMetadata(t, (path: string) => {
+    if (path === "/v1/search/track") {
+      return {
+        tracks: [
+          release("96-months", "96 Months"),
+          release("now-60", "Now That's What I Call Music! 60"),
+          release("single", "This Is What You Came For"),
+        ],
+      };
+    }
+    if (path === `/v1/artist/${artist.id}`) {
+      return {
+        ...artist,
+        albums: [
+          {
+            id: "96-months",
+            title: "96 Months",
+            type: "Album",
+            secondaryTypes: [],
+            firstReleaseDate: "2024-08-09",
+          },
+          {
+            id: "now-60",
+            title: "Now That's What I Call Music! 60",
+            type: "Album",
+            secondaryTypes: ["Compilation"],
+            firstReleaseDate: "2016-11-04",
+          },
+          {
+            id: "single",
+            title: "This Is What You Came For",
+            type: "Single",
+            secondaryTypes: [],
+            firstReleaseDate: "2016-04-30",
+          },
+        ],
+      };
+    }
+    fetched.push(path);
+    if (path === "/v1/album/single")
+      return albumEntry("single", "This Is What You Came For", artist, [
+        "This Is What You Came For",
+      ]);
+    return null;
+  });
+
+  const resolved = await resolveTrackSearchContext({
+    artistName: "Calvin Harris feat. Rihanna",
+    artistMbid: artist.id,
+    trackName: "This Is What You Came For",
+  });
+
+  assert.equal(resolved.albumMbid, "single");
+  assert.equal(resolved.albumName, "This Is What You Came For");
+  assert.deepEqual(fetched, ["/v1/album/single"]);
+});
+
+test("a release that does not list the song gives way to the next one the artist put out", async (t) => {
+  const artist = artistEntry("second-take", "Second Take");
+  const hit = (albumId: string) => ({
+    recordingId: `recording-${albumId}`,
+    title: "Signature Song",
+    artistId: artist.id,
+    artistName: artist.name,
+    albumId,
+    albumTitle: albumId,
+  });
+  stubMetadata(t, (path: string) => {
+    if (path === "/v1/search/track") return { tracks: [hit("first-cut"), hit("own-album")] };
+    if (path === `/v1/artist/${artist.id}`) {
+      return {
+        ...artist,
+        albums: [
+          {
+            id: "first-cut",
+            title: "First Cut",
+            type: "Album",
+            secondaryTypes: [],
+            firstReleaseDate: "2010-01-01",
+          },
+          {
+            id: "own-album",
+            title: "Own Album",
+            type: "Album",
+            secondaryTypes: [],
+            firstReleaseDate: "2016-05-01",
+          },
+        ],
+      };
+    }
+    if (path === "/v1/album/first-cut")
+      return albumEntry("first-cut", "First Cut", artist, ["Something Else"]);
+    if (path === "/v1/album/own-album")
+      return albumEntry("own-album", "Own Album", artist, ["Signature Song"]);
+    return null;
+  });
+
+  const resolved = await resolveTrackSearchContext({
+    artistName: "Second Take",
+    artistMbid: artist.id,
+    trackName: "Signature Song",
+  });
+
+  assert.equal(resolved.albumMbid, "own-album");
+  assert.equal(resolved.trackMbid, "own-album-1");
+});
+
+test("a track that names an album keeps that album over the artist's own earlier release", async (t) => {
+  const artist = artistEntry("named-album", "Named Album Band");
+  const hit = (albumId: string, albumTitle: string) => ({
+    recordingId: `recording-${albumId}`,
+    title: "Named Song",
+    artistId: artist.id,
+    artistName: artist.name,
+    albumId,
+    albumTitle,
+  });
+  stubMetadata(t, (path: string) => {
+    if (path === "/v1/search/track")
+      return { tracks: [hit("hits", "Greatest Hits"), hit("single", "Named Song")] };
+    if (path === `/v1/artist/${artist.id}`)
+      return {
+        ...artist,
+        albums: [
+          {
+            id: "hits",
+            title: "Greatest Hits",
+            type: "Album",
+            secondaryTypes: ["Compilation"],
+            firstReleaseDate: "2016-01-01",
+          },
+          {
+            id: "single",
+            title: "Named Song",
+            type: "Single",
+            secondaryTypes: [],
+            firstReleaseDate: "2009-01-01",
+          },
+        ],
+      };
+    return null;
+  });
+  const { findTrackReleaseGroup } =
+    await import("../../backend/services/apiClients/crossProvider.ts");
+
+  const named = await findTrackReleaseGroup({
+    artistMbid: artist.id,
+    artistName: artist.name,
+    trackName: "Named Song",
+    albumName: "Greatest Hits",
+  });
+
+  assert.equal(named, "hits");
+});
+
+test("a track the search index leaves out takes its studio release over an earlier live one", async (t) => {
+  const artist = artistEntry("fallback-band", "Fallback Band");
+  const release = (
+    groupId: string,
+    primaryType: string,
+    secondaryTypes: string[],
+    date: string,
+  ) => ({
+    id: `${groupId}-release`,
+    status: "Official",
+    date,
+    "release-group": {
+      id: groupId,
+      title: "Fallback Song",
+      "primary-type": primaryType,
+      "secondary-types": secondaryTypes,
+    },
+    "artist-credit": [{ name: artist.name, artist: { id: artist.id, name: artist.name } }],
+  });
+  stubMetadata(t, (path: string) => {
+    if (path === "/v1/search/track") return { tracks: [] };
+    if (path === `/v1/artist/${artist.id}`) return { ...artist, albums: [] };
+    if (path === "/ws/2/recording")
+      return {
+        recordings: [
+          {
+            title: "Fallback Song",
+            releases: [
+              release("live-early", "Album", ["Live"], "2012-01-01"),
+              release("studio", "Album", [], "2014-01-01"),
+            ],
+          },
+        ],
+      };
+    return null;
+  });
+  const { findTrackReleaseGroup } =
+    await import("../../backend/services/apiClients/crossProvider.ts");
+
+  const found = await findTrackReleaseGroup({
+    artistMbid: artist.id,
+    artistName: artist.name,
+    trackName: "Fallback Song",
+    albumName: "",
+  });
+
+  assert.equal(found, "studio");
+});
+
 test("a download takes the album of its title that lists the song, over the album the job named or the artist's first album of that title", async (t) => {
   const weezer = artistEntry("weezer", "Weezer");
   const albums = {
@@ -1145,4 +1363,240 @@ test("an album that lists the track's recording is the track's album whatever th
   const unlisted = await resolveTrackSearchContext({ ...track, trackMbid: "hits-1" });
   assert.equal(unlisted.albumMbid, "hits");
   assert.equal(unlisted.albumName, "Greatest Hits");
+});
+
+const deezerSong = (title: string, duration?: number, artist = "Artist") => ({
+  id: 1,
+  title,
+  duration,
+  artist: { name: artist },
+});
+
+test("a Deezer length counts only when artist, title, numbers, and version all agree", () => {
+  const pick = (trackName: string, candidate: ReturnType<typeof deezerSong>) =>
+    pickDeezerTrackLength([candidate], { artistName: "Artist", trackName });
+  assert.equal(pick("Song", deezerSong("Song", 201)), 201000);
+  assert.equal(pick("Song", deezerSong("Song - 2011 Remaster", 201)), 201000);
+  const longTitle = "The Ballad of the Endless Summer Night Pt. 2";
+  assert.equal(pick(longTitle, deezerSong(longTitle.replace("2", "3"), 201)), null);
+  assert.equal(
+    pick(longTitle.replace("2", "II"), deezerSong(longTitle.replace("2", "III"), 201)),
+    null,
+  );
+  assert.equal(pick("Song", deezerSong("Song (Live)", 201)), null);
+  assert.equal(
+    pick("Song (Live at Wembley 1986)", deezerSong("Song (Live at Wembley 1992)", 201)),
+    null,
+  );
+  assert.equal(
+    pick(
+      "Song (Live at Wembley 1986)",
+      deezerSong("Song (Live at Wembley 1986) - 2011 Remaster", 201),
+    ),
+    201000,
+  );
+  assert.equal(
+    pick(
+      "Song (Live at Wembley 1986)",
+      deezerSong("Song (2011 Remaster) (Live at Wembley 1986)", 201),
+    ),
+    201000,
+  );
+  assert.equal(
+    pick(
+      "Song (Live at Wembley 1986 feat. Guest)",
+      deezerSong("Song (Live at Wembley 1992 feat. Guest)", 201),
+    ),
+    null,
+  );
+  assert.equal(
+    pick(
+      "Song - Live at Wembley 1986",
+      deezerSong("Song - 2011 Remaster - Live at Wembley 1986", 201),
+    ),
+    201000,
+  );
+  assert.equal(
+    pick(
+      "Song (Live at Wembley 1986)",
+      deezerSong("Song - 2011 Remaster (Live at Wembley 1986)", 201),
+    ),
+    201000,
+  );
+  assert.equal(
+    pick(
+      "Song feat. Guest (Live at Wembley 1986)",
+      deezerSong("Song feat. Guest (Live at Wembley 1992)", 201),
+    ),
+    null,
+  );
+  assert.equal(pick("Song (feat. 2 Chainz)", deezerSong("Song", 201)), 201000);
+  assert.equal(pick("Song - feat. 2 Chainz", deezerSong("Song", 201)), 201000);
+  assert.equal(
+    pick(
+      "Song (Part 2) - Live at Wembley 1986",
+      deezerSong("Song, Part 2 - Live at Wembley 1986", 201),
+    ),
+    201000,
+  );
+  assert.equal(pick("Song", deezerSong("Song (Remix)", 201)), null);
+  assert.equal(pick("Song", deezerSong("Another Tune", 201)), null);
+  assert.equal(pick("Song", deezerSong("Song", 201, "Other Artist")), null);
+  assert.equal(pick("Song", deezerSong("Song")), null);
+  assert.equal(pick("Song", deezerSong("Song", 0)), null);
+  assert.equal(
+    pickDeezerTrackLength([deezerSong("Song (Live)", 250), deezerSong("Song", 201, "Alias")], {
+      artistName: "Artist",
+      artistAliases: ["Alias"],
+      trackName: "Song",
+    }),
+    201000,
+  );
+});
+
+test("a compilation track's Deezer length comes from its own artist, not from a Various Artists copy", async (t) => {
+  clearDeezerCaches();
+  const asked: unknown[] = [];
+  stubMetadata(t, (path, params) => {
+    if (path !== "/search/track") return null;
+    asked.push(params.q);
+    return {
+      data: [deezerSong("Song", 250, "Various Artists"), deezerSong("Song", 201, "Justice")],
+    };
+  });
+  const resolved = await resolveTrackSearchContext({
+    artistName: "Various Artists",
+    trackName: "Song",
+    artistAliases: ["Justice"],
+  });
+  assert.deepEqual([asked, resolved.durationMs], [["Justice Song"], 201000]);
+});
+
+test("a track with no length takes it from a confident Deezer match", async (t) => {
+  clearDeezerCaches();
+  let found = deezerSong("Song", 201);
+  stubMetadata(t, (path) => (path === "/search/track" ? { data: [found] } : null));
+  const track = { artistName: "Artist", trackName: "Song" };
+
+  assert.equal((await resolveTrackSearchContext(track)).durationMs, 201000);
+
+  clearDeezerCaches();
+  found = deezerSong("Song (Live)", 250);
+  assert.equal((await resolveTrackSearchContext(track)).durationMs, null);
+});
+
+test("a track that has a length never asks Deezer for one", async (t) => {
+  clearDeezerCaches();
+  const asked: string[] = [];
+  stubMetadata(t, (path) => {
+    asked.push(path);
+    return path === "/search/track" ? { data: [deezerSong("Song", 201)] } : null;
+  });
+
+  const resolved = await resolveTrackSearchContext({
+    artistName: "Artist",
+    trackName: "Song",
+    durationMs: 180000,
+  });
+
+  assert.equal(resolved.durationMs, 180000);
+  assert.ok(!asked.includes("/search/track"));
+});
+
+test("a failing Deezer search leaves the track without a length", async (t) => {
+  clearDeezerCaches();
+  let asked = 0;
+  stubMetadata(t, (path) => {
+    if (path !== "/search/track") return null;
+    asked += 1;
+    throw new Error("Deezer is down");
+  });
+
+  const resolved = await resolveTrackSearchContext({ artistName: "Artist", trackName: "Song" });
+
+  assert.equal(asked > 0, true);
+  assert.equal(resolved.durationMs, null);
+  assert.equal(resolved.metadataUnreachable, undefined);
+});
+
+test("a compilation track takes its own artist's names, whatever an earlier search stored for it", async (t) => {
+  const various = {
+    ...artistEntry(VARIOUS_ARTISTS_MBID, "Various Artists"),
+    aliases: ["(Karaoke) Various Artists", "V.V.A.A."],
+  };
+  const compilation = {
+    ...albumEntry("game", "Game Album", various, ["Starting from Zero", "Interlude"]),
+    artists: [various, { ...artistEntry("justice", "Justice"), aliases: ["JUST†CE"] }],
+  };
+  const [release] = compilation.releases ?? [];
+  assert.ok(release);
+  const releases = [
+    {
+      ...release,
+      tracks: release.tracks.map((track, index) => ({
+        ...track,
+        artistId: index === 0 ? "justice" : VARIOUS_ARTISTS_MBID,
+      })),
+    },
+  ];
+  stubMetadata(t, (path) => {
+    if (path === "/v1/album/game") return { ...compilation, releases };
+    if (path === `/v1/artist/${VARIOUS_ARTISTS_MBID}`) return various;
+    return null;
+  });
+  const track = {
+    artistName: "Various Artists",
+    artistMbid: VARIOUS_ARTISTS_MBID,
+    trackName: "Starting from Zero",
+    trackMbid: "game-1",
+    albumName: "Game Album",
+    albumMbid: "game",
+  };
+  const placed = {
+    durationMs: 200000,
+    trackNumber: 1,
+    albumTrackTitles: ["Starting from Zero", "Interlude"],
+  };
+  const interlude = { trackName: "Interlude", trackMbid: "game-2" };
+  for (const [stored, expected] of [
+    [{}, ["Justice", "JUST†CE"]],
+    [{ artistAliases: various.aliases }, ["Justice", "JUST†CE"]],
+    [{ ...placed, artistAliases: various.aliases }, ["Justice", "JUST†CE"]],
+    [{ artistName: "Justice", artistAliases: various.aliases }, ["Justice", "JUST†CE"]],
+    [
+      { artistAliases: ["Justice", "Justice Live Band"] },
+      ["Justice", "JUST†CE", "Justice Live Band"],
+    ],
+    [{ artistAliases: ["Just Ice"] }, ["Justice", "JUST†CE", "Just Ice"]],
+    [{ ...interlude, artistAliases: various.aliases }, []],
+    [{ ...interlude, artistAliases: ["Someone"] }, ["Someone"]],
+    [interlude, []],
+    [{ albumMbid: null, albumName: null, trackMbid: null }, []],
+  ] as const) {
+    const resolved = await resolveTrackSearchContext({
+      ...track,
+      ...stored,
+      artistAliases: "artistAliases" in stored ? [...stored.artistAliases] : [],
+      albumTrackTitles: "albumTrackTitles" in stored ? [...stored.albumTrackTitles] : [],
+    });
+    assert.deepEqual(resolved.artistAliases, expected, JSON.stringify(stored));
+  }
+  const credited = releases.map((entry) => ({
+    ...entry,
+    tracks: entry.tracks.map((listed) => ({
+      ...listed,
+      credits: [
+        { id: "justice", name: "Just!ce", joinPhrase: " feat. " },
+        { id: "michael-mcdonald", name: "Michael McDonald", joinPhrase: "" },
+      ],
+    })),
+  }));
+  vi.restoreAllMocks();
+  stubMetadata(t, (path) =>
+    path === "/v1/album/game-credited"
+      ? { ...compilation, id: "game-credited", releases: credited }
+      : null,
+  );
+  const resolved = await resolveTrackSearchContext({ ...track, albumMbid: "game-credited" });
+  assert.deepEqual(resolved.artistAliases, ["Just!ce", "Justice", "JUST†CE"]);
 });

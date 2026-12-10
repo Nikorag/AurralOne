@@ -12,8 +12,12 @@ import { userOps } from "../db/helpers/index.ts";
 import { emitPluginEvent } from "./plugins/pluginEvents.ts";
 import { logger } from "./logger.ts";
 import { asAppError } from "../../lib/errors.ts";
-import { artistNames } from "../../lib/artistCredit.ts";
-import { MBID_PATTERN } from "../../lib/mbid.ts";
+import {
+  artistMbidsFromTag,
+  artistNames,
+  isVariousArtistsCredit,
+  VARIOUS_ARTISTS_MBID,
+} from "../../lib/artistCredit.ts";
 
 type PlayEventInput = {
   trackId?: unknown;
@@ -43,9 +47,10 @@ const resolveAlbumKeyStmt = db.prepare<[string, string, string, string], { ident
 `);
 const libraryTrackStmt = db.prepare<
   [string, string],
-  Pick<LibraryTracksRow, "metadata_json"> & Pick<LibraryAlbumsRow, "mbid" | "release_group_mbid">
+  Pick<LibraryTracksRow, "artist_mbid" | "artist_mbids_json" | "metadata_json"> &
+    Pick<LibraryAlbumsRow, "mbid" | "release_group_mbid">
 >(`
-  SELECT track.metadata_json, album.mbid, album.release_group_mbid
+  SELECT track.artist_mbid, track.artist_mbids_json, track.metadata_json, album.mbid, album.release_group_mbid
   FROM library_albums AS album
   JOIN library_album_tracks AS link ON link.album_id = album.id
   JOIN library_tracks AS track ON track.id = link.track_id
@@ -64,7 +69,9 @@ const getArtistsStmt = db.prepare<
     last_played_at: number;
   }
 >(`
-  SELECT artist, MAX(artist_mbid) AS artist_mbid, COUNT(*) AS play_count,
+  SELECT artist,
+         MAX(CASE WHEN LOWER(COALESCE(artist_mbid, '')) != '${VARIOUS_ARTISTS_MBID}' THEN artist_mbid END) AS artist_mbid,
+         COUNT(*) AS play_count,
          MAX(played_at) AS last_played_at
   FROM play_events
   WHERE user_id = ?
@@ -77,13 +84,12 @@ const text = (value: unknown, max = 500) =>
   String(value || "")
     .trim()
     .slice(0, max);
-const positiveInt = <Fallback extends number | null = null>(
-  value: unknown,
-  fallback: Fallback = null as Fallback,
-) => {
+function positiveInt(value: unknown): number | null;
+function positiveInt(value: unknown, fallback: number): number;
+function positiveInt(value: unknown, fallback: number | null = null): number | null {
   const parsed = Number(value);
   return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : fallback;
-};
+}
 
 const albumReference = (value: unknown) => {
   const raw = text(value, 500);
@@ -118,21 +124,34 @@ const trackTagsSchema = v.looseObject({
   ),
 });
 
-const tagMbids = (value: unknown) => [
-  ...new Set(
-    [value].flat().flatMap((id) => {
-      const normalized = text(id, 100).toLowerCase();
-      return MBID_PATTERN.test(normalized) ? [normalized] : [];
-    }),
-  ),
-];
+const resolveStoredArtistMbids = (
+  track: Pick<LibraryTracksRow, "artist_mbid" | "artist_mbids_json">,
+) => {
+  if (track.artist_mbids_json) {
+    try {
+      const parsed = artistMbidsFromTag(JSON.parse(track.artist_mbids_json));
+      if (parsed.length > 0) return parsed;
+    } catch {}
+  }
+  return track.artist_mbid ? artistMbidsFromTag(track.artist_mbid) : [];
+};
+
+const resolveTrackArtistMbids = (
+  track: Pick<LibraryTracksRow, "artist_mbid" | "artist_mbids_json">,
+  tags: v.InferOutput<typeof trackTagsSchema>["tags"],
+) => {
+  const stored = resolveStoredArtistMbids(track);
+  return stored.length
+    ? stored
+    : artistMbidsFromTag(tags?.mbArtistId ?? tags?.musicbrainz_artistid);
+};
 
 const libraryListenIds = (albumKey: string | null, title: string) => {
   const matches = albumKey ? libraryTrackStmt.all(albumKey, title) : [];
   const [track] = matches;
   if (!track || matches.length > 1) return {};
   const tags = dbHelpers.readJSON(trackTagsSchema, track.metadata_json, "library track tags")?.tags;
-  const artistMbids = tagMbids(tags?.mbArtistId ?? tags?.musicbrainz_artistid);
+  const artistMbids = resolveTrackArtistMbids(track, tags);
   const names = artistNames(tags?.artists);
   return {
     albumMbid: track.release_group_mbid,
@@ -172,12 +191,16 @@ export const getPlayHistory = (
 
 export const getTopPlayedArtists = (userId: number, { limit = 20 }: { limit?: unknown } = {}) => {
   const safeLimit = Math.min(100, Math.max(1, positiveInt(limit, 20)));
-  return getArtistsStmt.all(userId, safeLimit).map((row) => ({
-    artistName: row.artist,
-    mbid: row.artist_mbid || null,
-    playcount: Number(row.play_count) || 0,
-    lastPlayedAt: Number(row.last_played_at) || null,
-  }));
+  return getArtistsStmt
+    .all(userId, safeLimit + 10)
+    .filter((row) => !isVariousArtistsCredit(row.artist))
+    .slice(0, safeLimit)
+    .map((row) => ({
+      artistName: row.artist,
+      mbid: row.artist_mbid || null,
+      playcount: Number(row.play_count) || 0,
+      lastPlayedAt: Number(row.last_played_at) || null,
+    }));
 };
 
 const insertEventStmt = db.prepare<
@@ -205,62 +228,87 @@ const insertEventStmt = db.prepare<
   RETURNING id
 `);
 
-export const recordPlayEvent = (userId: number, input: PlayEventInput = {}) => {
+const normalizePlayedAt = (value: unknown) => {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return Date.now();
+  return parsed < 10_000_000_000 ? Math.trunc(parsed * 1000) : Math.trunc(parsed);
+};
+
+const enqueuePlayEventDeliveries = (
+  userId: number,
+  eventId: number,
+  connections: ReturnType<typeof scrobbleConnectionStore.getConnections>,
+) => {
+  for (const [provider, connection] of Object.entries(connections)) {
+    const delivery = {
+      eventId,
+      userId,
+      provider,
+      connectionRevision: connection.connectionRevision,
+    };
+    if (v.is(playEventDeliverySchema, delivery)) playEventQueue.enqueue(delivery);
+  }
+};
+
+const normalizePlayEventInput = (input: PlayEventInput) => {
   const trackId = text(input.trackId, 500);
   const title = text(input.title, 500);
   const artist = text(input.artist, 500);
   if (!trackId || !title || !artist) throw new Error("trackId, title, and artist are required");
-  const playedAtValue = Number(input.playedAt);
-  const playedAt = Number.isFinite(playedAtValue)
-    ? playedAtValue < 10_000_000_000
-      ? Math.trunc(playedAtValue * 1000)
-      : Math.trunc(playedAtValue)
-    : Date.now();
-  const albumKey = resolveAlbumKey(input);
+  const rawArtistMbid = text(input.artistMbid, 100) || null;
+  return {
+    trackId,
+    title,
+    artist,
+    playedAt: normalizePlayedAt(input.playedAt),
+    albumKey: resolveAlbumKey(input),
+    artistMbid: isVariousArtistsCredit(null, rawArtistMbid) ? null : rawArtistMbid,
+    album: text(input.album, 500) || null,
+    albumMbid: text(input.albumMbid, 100) || null,
+    trackMbid: text(input.trackMbid, 100) || null,
+    durationMs: positiveInt(input.durationMs),
+    source: text(input.source, 50) || "unknown",
+  };
+};
+
+export const recordPlayEvent = (userId: number, input: PlayEventInput = {}) => {
+  const normalized = normalizePlayEventInput(input);
   const connections = scrobbleConnectionStore.getConnections(userId);
   const eventId = db.transaction(() => {
     const row = insertEventStmt.get(
       userId,
-      trackId,
-      title,
-      artist,
-      text(input.album, 500) || null,
-      albumKey,
-      text(input.artistMbid, 100) || null,
-      text(input.albumMbid, 100) || null,
-      text(input.trackMbid, 100) || null,
-      positiveInt(input.durationMs),
-      playedAt,
-      text(input.source, 50) || "unknown",
+      normalized.trackId,
+      normalized.title,
+      normalized.artist,
+      normalized.album,
+      normalized.albumKey,
+      normalized.artistMbid,
+      normalized.albumMbid,
+      normalized.trackMbid,
+      normalized.durationMs,
+      normalized.playedAt,
+      normalized.source,
       Date.now(),
     );
     if (!row) throw new Error("Play event was not saved");
-    for (const [provider, connection] of Object.entries(connections)) {
-      const delivery = {
-        eventId: row.id,
-        userId,
-        provider,
-        connectionRevision: connection.connectionRevision,
-      };
-      if (v.is(playEventDeliverySchema, delivery)) playEventQueue.enqueue(delivery);
-    }
+    enqueuePlayEventDeliveries(userId, row.id, connections);
     return row.id;
   })();
   const event = toPublicEvent(getEventStmt.get(eventId));
   emitPluginEvent("track.played", {
     user: { id: userId, username: userOps.getUserById(userId)?.username ?? null },
     track: {
-      id: trackId,
-      title,
-      artist,
-      album: text(input.album, 500) || null,
-      durationMs: positiveInt(input.durationMs),
-      artistMbid: text(input.artistMbid, 100) || null,
-      albumMbid: text(input.albumMbid, 100) || null,
-      trackMbid: text(input.trackMbid, 100) || null,
+      id: normalized.trackId,
+      title: normalized.title,
+      artist: normalized.artist,
+      album: normalized.album,
+      durationMs: normalized.durationMs,
+      artistMbid: normalized.artistMbid,
+      albumMbid: normalized.albumMbid,
+      trackMbid: normalized.trackMbid,
     },
-    playedAt,
-    source: text(input.source, 50) || "unknown",
+    playedAt: normalized.playedAt,
+    source: normalized.source,
   });
   return event;
 };
@@ -281,7 +329,7 @@ const sendListen = async (connection: ScrobbleConnection, listen: ListenbrainzSu
     baseUrl:
       connection.provider === "koito"
         ? getKoitoListenBrainzBaseUrl(connection.baseUrl || "")
-        : undefined,
+        : connection.baseUrl || undefined,
     event: listen,
   });
 };
@@ -295,26 +343,29 @@ export const sendNowPlaying = (
   const artist = text(input.artist, 500);
   if (!title || !artist) throw new Error("title and artist are required");
   const connections = Object.values(scrobbleConnectionStore.getConnections(userId));
+  const rawArtistMbid = text(input.artistMbid, 100) || null;
+  const artistMbid = isVariousArtistsCredit(null, rawArtistMbid) ? null : rawArtistMbid;
   const listen = {
     listenType: "playing_now",
     title,
     artist,
     album: text(input.album, 500) || null,
     durationMs: positiveInt(input.durationMs),
-    artistMbids: [text(input.artistMbid, 100) || null],
+    artistMbids: [artistMbid],
     albumMbid: text(input.albumMbid, 100) || null,
     trackMbid: text(input.trackMbid, 100) || null,
     ...(connections.length > 0 && libraryListenIds(resolveAlbumKey(input), title)),
   } satisfies ListenbrainzSubmitEvent;
-  setLocalNowPlaying(userId, {
+  const track = {
     title,
     artist,
     album: listen.album,
+    albumMbid: listen.albumMbid,
     durationMs: listen.durationMs,
-    entry,
-  });
+  };
+  setLocalNowPlaying(userId, { ...track, entry });
   return Promise.all([
-    shareNowPlaying(userId, { title, artist, album: listen.album, durationMs: listen.durationMs }),
+    shareNowPlaying(userId, track),
     ...connections.map((connection) =>
       sendListen(connection, listen).catch((error: unknown) => {
         logger.info("scrobbling", `${connection.provider} did not take now playing`, {
@@ -327,10 +378,17 @@ export const sendNowPlaying = (
 
 export const showScrobbleAsNowPlaying = (
   userId: number,
-  { title, artist, album, durationMs, playedAt }: NonNullable<ReturnType<typeof recordPlayEvent>>,
+  {
+    title,
+    artist,
+    album,
+    albumMbid,
+    durationMs,
+    playedAt,
+  }: NonNullable<ReturnType<typeof recordPlayEvent>>,
   entry: QueueEntry | null,
 ) => {
-  const track = { title, artist, album, durationMs };
+  const track = { title, artist, album, albumMbid, durationMs };
   if (setNowPlayingFromScrobble(userId, { ...track, playedAt, entry })) {
     void shareNowPlaying(userId, track);
   }
@@ -344,16 +402,15 @@ export const deliverPlayEvent = async ({
 }: v.InferOutput<typeof playEventDeliverySchema>) => {
   const event = toPublicEvent(getEventStmt.get(eventId));
   const connection = scrobbleConnectionStore.getConnection(userId, provider);
-  if (
-    !event ||
-    !connection ||
-    !connectionRevision ||
-    connection.connectionRevision !== connectionRevision
-  )
-    return;
+  const skip = (reason: string) =>
+    logger.info("scrobbling", `${provider} play was not sent`, { eventId, userId, reason });
+  if (!event) return skip("the play no longer exists");
+  if (!connection) return skip("the connection is gone or incomplete");
+  if (!connectionRevision || connection.connectionRevision !== connectionRevision)
+    return skip("the connection was saved again after the play");
   await sendListen(connection, {
     ...event,
-    artistMbids: [event.artistMbid],
+    artistMbids: artistMbidsFromTag(event.artistMbid),
     ...libraryListenIds(event.albumKey, event.title),
     listenType: "single",
   });

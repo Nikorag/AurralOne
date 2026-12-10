@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
 import { getRequestListener } from "@hono/node-server";
 import { Hono } from "hono";
 import { compress } from "hono/compress";
 import { WebSocketServer } from "ws";
 import { isRootHtmlNavigation } from "../../../lib/connectTunnel.ts";
+import { getConnectConfig } from "./connectStore.ts";
 import { authenticateConnect } from "../../middleware/guards.ts";
 import { rateLimit } from "../../middleware/rateLimit.ts";
 import { createRequestFailureLogger } from "../../middleware/requestFailureLogger.ts";
@@ -63,6 +63,7 @@ export function createConnectApp() {
     .use(rateLimit({ windowMs: FIFTEEN_MINUTES, limit: 5000 }))
     .use(authenticateConnect)
     .use("/api/auth/login", signInLimit)
+    .use("/api/auth/reauth", signInLimit)
     .use("/api/auth/pair", signInLimit)
     .use("/api/auth/connect-exchange", signInLimit)
     .use("/api/users/me/password", signInLimit)
@@ -71,7 +72,8 @@ export function createConnectApp() {
     .route("/", shareApp)
     .all("/", (c) => {
       if (isRootHtmlNavigation(c.req.method, c.req.path, c.req.header("accept"))) {
-        return c.redirect(appOrigin, 302);
+        const { connectUrl } = getConnectConfig();
+        return c.redirect(connectUrl ? `${appOrigin}/#${connectUrl}` : appOrigin, 302);
       }
       return c.text("Not found", 404);
     })
@@ -106,7 +108,11 @@ export async function startConnectListener(): Promise<ConnectListenerHandle> {
     });
   });
 
-  const { port } = server.address() as AddressInfo;
+  const address = server.address();
+  if (!address || typeof address === "string") {
+    throw new Error("Connect listener did not bind to a TCP port");
+  }
+  const { port } = address;
   return {
     port,
     async close() {

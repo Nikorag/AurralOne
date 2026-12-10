@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { parseResponse } from "hono/client";
-import { useAudioQueue } from "./audioQueueContext.ts";
+import { useAudioQueue, useAudioVolume } from "./audioQueueContext.ts";
 import {
   PLAYBACK_RATES,
   PodcastPlayerContext,
@@ -41,10 +41,13 @@ const readNumber = (key: string, fallback: number) => {
   }
 };
 
+const asRecord = (value: unknown): Record<string, unknown> =>
+  value !== null && typeof value === "object" ? Object.fromEntries(Object.entries(value)) : {};
+
 const readSkip = () => {
   try {
     const stored: unknown = JSON.parse(window.localStorage.getItem(SKIP_KEY) ?? "{}");
-    const record = stored && typeof stored === "object" ? (stored as Record<string, unknown>) : {};
+    const record = asRecord(stored);
     const pick = (value: unknown, fallback: number) =>
       typeof value === "number" && value > 0 && value <= 300 ? value : fallback;
     return { back: pick(record.back, 15), forward: pick(record.forward, 30) };
@@ -56,7 +59,7 @@ const readSkip = () => {
 const readEffects = (): PodcastEffects => {
   try {
     const stored: unknown = JSON.parse(window.localStorage.getItem(EFFECTS_KEY) ?? "{}");
-    const record = stored && typeof stored === "object" ? (stored as Record<string, unknown>) : {};
+    const record = asRecord(stored);
     return { voiceBoost: record.voiceBoost === true, trimSilence: record.trimSilence === true };
   } catch {
     return { voiceBoost: false, trimSilence: false };
@@ -92,6 +95,7 @@ const startPosition = (episode: PodcastEpisode) => {
 export function PodcastPlayerProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
   const music = useAudioQueue();
+  const { volume, muted } = useAudioVolume();
   const audio = useMemo(() => {
     const element = new Audio();
     element.preload = "metadata";
@@ -204,7 +208,7 @@ export function PodcastPlayerProvider({ children }: { children: ReactNode }) {
       });
       void parseResponse(podcastsClient.episodes[":id"].$get({ param: { id: String(next.id) } }))
         .then(({ episode: fresh }) => {
-          if (episodeRef.current?.id !== next.id || !fresh) return;
+          if (episodeRef.current?.id !== next.id) return;
           const ahead = fresh.progress.positionSeconds;
           if (fresh.progress.updatedAt > next.progress.updatedAt && ahead > audio.currentTime + 5) {
             if (audio.currentTime < 30) audio.currentTime = ahead;
@@ -316,9 +320,9 @@ export function PodcastPlayerProvider({ children }: { children: ReactNode }) {
   }, [save]);
 
   useEffect(() => {
-    audio.volume = music.volume;
-    audio.muted = music.muted;
-  }, [audio, music.volume, music.muted]);
+    audio.volume = volume;
+    audio.muted = muted;
+  }, [audio, volume, muted]);
 
   useEffect(() => {
     if (sleep.mode !== "time") return undefined;
@@ -443,8 +447,8 @@ export function PodcastPlayerProvider({ children }: { children: ReactNode }) {
   const showBar = episode !== null && lastPlayer === "podcast";
 
   useEffect(() => {
+    if (!("mediaSession" in navigator) || !showBar) return undefined;
     const session = navigator.mediaSession;
-    if (!session || typeof MediaMetadata === "undefined" || !showBar || !episode) return undefined;
     session.metadata = new MediaMetadata({
       title: episode.title,
       artist: episode.podcastTitle,

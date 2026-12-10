@@ -16,15 +16,21 @@ import {
   setupIsolatedBackend,
 } from "../helpers/backendTestHarness.ts";
 
-const [isolatedState, { db }, subsonic, libraryStore, artworkService, { resolveLibraryTracks }] =
-  await setupIsolatedBackend(
-    "subsonic-library",
-    () => import("../../backend/config/db-sqlite.ts"),
-    () => import("../../backend/services/subsonicLibraryService.ts"),
-    () => import("../../backend/services/libraryMediaStore.ts"),
-    () => import("../../backend/services/customArtworkService.ts"),
-    () => import("../../backend/services/libraryTrackLookup.ts"),
-  );
+const [
+  isolatedState,
+  { db },
+  subsonic,
+  libraryStore,
+  artworkService,
+  { libraryTagsByPath, resolveLibraryTracks },
+] = await setupIsolatedBackend(
+  "subsonic-library",
+  () => import("../../backend/config/db-sqlite.ts"),
+  () => import("../../backend/services/subsonicLibraryService.ts"),
+  () => import("../../backend/services/libraryMediaStore.ts"),
+  () => import("../../backend/services/customArtworkService.ts"),
+  () => import("../../backend/services/libraryTrackLookup.ts"),
+);
 
 const {
   getSong,
@@ -445,6 +451,36 @@ test("resolves playlist descriptors to library tracks in bulk", () => {
     format: "flac",
     available: true,
   });
+  // Its title starts with "Mbid Song", but the MBID already identifies the track it stands for.
+  const decoy = upsertLibraryTrack({
+    identityKey: "test-track:Mbid Song (Live)",
+    title: "Mbid Song (Live)",
+    artistName: artistB.name,
+  });
+  linkLibraryAlbumTrack({ albumId: album.id, trackId: decoy.id, trackNumber: 3 });
+  upsertLibraryMediaFile({
+    trackId: decoy.id,
+    albumId: album.id,
+    source: "aurral",
+    path: "/test/Mbid Album/Mbid Song (Live).flac",
+    format: "flac",
+    available: true,
+  });
+  const retagged = upsertLibraryTrack({
+    identityKey: "test-track:Retagged Song",
+    title: "Retagged Song",
+    artistName: "Artist B feat. Guest",
+  });
+  linkLibraryAlbumTrack({ albumId: album.id, trackId: retagged.id, trackNumber: 2 });
+  const retaggedPath = "/test/Mbid Album/Retagged Song.flac";
+  upsertLibraryMediaFile({
+    trackId: retagged.id,
+    albumId: album.id,
+    source: "aurral",
+    path: retaggedPath,
+    format: "flac",
+    available: true,
+  });
 
   const descriptors = [
     { artistName: "Artist A", trackName: "Old Song" },
@@ -464,6 +500,8 @@ test("resolves playlist descriptors to library tracks in bulk", () => {
       artistName: "Artist A",
       trackName: `Missing ${index}`,
     })),
+    // Saved before its file was retagged: the file it links to still identifies it.
+    { artistName: "Saved Artist", trackName: "Saved Title", filePath: retaggedPath },
   ];
   const prepare = db.prepare;
   let statements = 0;
@@ -481,15 +519,308 @@ test("resolves playlist descriptors to library tracks in bulk", () => {
   assert.equal(resolved[0]!.track.title, "Old Song");
   assert.equal(resolved[0]!.track.artistName, "Artist A");
   assert.equal(resolved[1]!.track.identityKey, "test-track:Mbid Song");
+  // A track an MBID or file identifies is not looked up by title, so look-alike titles stay unread.
+  assert.equal(
+    resolved[1]!.library.tracks.some((entry) => entry.id === decoy.id),
+    false,
+  );
   assert.equal(resolved[2], null);
   assert.equal(resolved[3], null);
   // Same recording MBID, different title: the canonical track (and its playlist id) still wins.
   assert.equal(resolved[4]!.track.identityKey, "test-track:Mbid Song");
   assert.equal(
-    resolved.slice(5).every((entry) => entry === null),
+    resolved.slice(5, -1).every((entry) => entry === null),
     true,
   );
+  assert.equal(resolved.at(-1)!.track.identityKey, "test-track:Retagged Song");
   assert.ok(statements <= 4, `expected a handful of statements, ran ${statements}`);
+
+  assert.deepEqual(
+    Object.fromEntries(libraryTagsByPath([retaggedPath, "/test/missing.flac", null])),
+    {
+      [retaggedPath]: {
+        trackName: "Retagged Song",
+        artistName: "Artist B feat. Guest",
+        albumName: "Mbid Album",
+        libraryTrackId: retagged.id,
+        libraryAlbumId: album.id,
+        libraryArtistId: artistB.id,
+      },
+    },
+  );
+  upsertLibraryMediaFile({
+    trackId: retagged.id,
+    albumId: album.id,
+    source: "aurral",
+    path: retaggedPath,
+    format: "flac",
+    available: false,
+  });
+  assert.equal(libraryTagsByPath([retaggedPath]).size, 0);
+});
+
+test("playlist entries resolve library tracks across punctuation, Deezer suffixes, credits, and album scope", () => {
+  const addLookupTrack = ({
+    key,
+    artistName,
+    title,
+    albumTitle,
+    trackArtistName = artistName,
+  }: {
+    key: string;
+    artistName: string;
+    title: string;
+    albumTitle: string;
+    trackArtistName?: string;
+  }) => {
+    const artist = upsertLibraryArtist({
+      identityKey: `lookup-artist:${key}`,
+      name: artistName,
+    });
+    const album = upsertLibraryAlbum({
+      identityKey: `lookup-album:${key}`,
+      artistId: artist.id,
+      title: albumTitle,
+      albumArtist: artistName,
+    });
+    const track = upsertLibraryTrack({
+      identityKey: `lookup-track:${key}`,
+      title,
+      artistName: trackArtistName,
+    });
+    linkLibraryAlbumTrack({ albumId: album.id, trackId: track.id, trackNumber: 1 });
+    const filePath = `/lookup/${key}.flac`;
+    upsertLibraryMediaFile({
+      trackId: track.id,
+      albumId: album.id,
+      source: "aurral",
+      path: filePath,
+      format: "flac",
+      available: true,
+    });
+    return filePath;
+  };
+  const cases = [
+    {
+      key: "curly-apostrophe",
+      artistName: "Lookup Tracy Chapman",
+      libraryTitle: "Talkin’ Bout a Revolution",
+      requestedTitle: "Talkin' Bout a Revolution",
+      requestedArtist: "Lookup Tracy Chapman",
+    },
+    {
+      key: "missing-apostrophe",
+      artistName: "Lookup Bee Gees",
+      libraryTitle: "Stayin' Alive",
+      requestedTitle: "Stayin Alive",
+      requestedArtist: "Lookup Bee Gees",
+    },
+    {
+      key: "diacritic-artist",
+      artistName: "Beéle",
+      libraryTitle: "Frente al Mar",
+      requestedTitle: "Frente al Mar",
+      requestedArtist: "Beele",
+    },
+    {
+      key: "punctuation-artist",
+      artistName: "J. Balvin",
+      libraryTitle: "Punctuation Lookup Song",
+      requestedTitle: "Punctuation Lookup Song",
+      requestedArtist: "J Balvin",
+    },
+    {
+      key: "unicode-hyphen",
+      artistName: "Lookup Rudolph",
+      libraryTitle: "Red‐Nosed Lookup",
+      requestedTitle: "Red-Nosed Lookup",
+      requestedArtist: "Lookup Rudolph",
+    },
+    {
+      key: "library-featured-title",
+      artistName: "Lookup Heaven Artist",
+      libraryTitle: "Heaven Baby (feat. ZAYN)",
+      requestedTitle: "Heaven Baby",
+      requestedArtist: "Lookup Heaven Artist",
+    },
+    {
+      key: "requested-featured-title",
+      artistName: "Lookup Feature Artist",
+      libraryTitle: "Feature Lookup Song",
+      requestedTitle: "Feature Lookup Song (feat. ZAYN)",
+      requestedArtist: "Lookup Feature Artist",
+    },
+    {
+      key: "deezer-with-title",
+      artistName: "Lookup With Artist",
+      libraryTitle: "With Lookup Song",
+      requestedTitle: "With Lookup Song (with Guest)",
+      requestedArtist: "Lookup With Artist",
+    },
+    {
+      key: "deezer-remaster-title",
+      artistName: "Lookup Remaster Artist",
+      libraryTitle: "Remaster Lookup Song",
+      requestedTitle: "Remaster Lookup Song (Remastered 1999)",
+      requestedArtist: "Lookup Remaster Artist",
+    },
+    {
+      key: "deezer-soundtrack-title",
+      artistName: "Lookup Footloose Artist",
+      libraryTitle: "Footloose Lookup Song",
+      requestedTitle: 'Footloose Lookup Song (From "Footloose" Soundtrack)',
+      requestedArtist: "Lookup Footloose Artist",
+    },
+    {
+      key: "combined-credit",
+      artistName: "Enra & Sleepermane",
+      libraryTitle: "Combined Credit Lookup",
+      requestedTitle: "Combined Credit Lookup",
+      requestedArtist: "Enra",
+    },
+  ];
+  for (const testCase of cases) {
+    addLookupTrack({
+      key: testCase.key,
+      artistName: testCase.artistName,
+      title: testCase.libraryTitle,
+      albumTitle: `Lookup Album ${testCase.key}`,
+    });
+  }
+
+  const resolved = resolveLibraryTracks(
+    cases.map((testCase) => ({
+      artistName: testCase.requestedArtist,
+      trackName: testCase.requestedTitle,
+      albumName: `Lookup Album ${testCase.key}`,
+    })),
+  );
+
+  assert.deepEqual(
+    resolved.map((match) => match?.file?.path ?? null),
+    cases.map((testCase) => `/lookup/${testCase.key}.flac`),
+  );
+
+  const compilationPath = addLookupTrack({
+    key: "compilation-only",
+    artistName: "Lookup Compilation Artist",
+    title: "Compilation Lookup Song",
+    albumTitle: "Original Lookup Album",
+  });
+  const [compilationMatch] = resolveLibraryTracks([
+    {
+      artistName: "Lookup Compilation Artist",
+      trackName: "Compilation Lookup Song",
+      albumName: "Best of Lookup",
+    },
+  ]);
+  assert.equal(compilationMatch?.file?.path, compilationPath);
+
+  const seriesPaths = ["series-one", "series-two"].map((key, index) =>
+    addLookupTrack({
+      key,
+      artistName: "Lookup Series Artist",
+      title: "Series Lookup Song",
+      albumTitle: `Lookup Episode ${index + 1}`,
+    }),
+  );
+  const [episodeMatch, missingEpisode] = resolveLibraryTracks([
+    {
+      artistName: "Lookup Series Artist",
+      trackName: "Series Lookup Song",
+      albumName: "Lookup Episode 2",
+    },
+    {
+      artistName: "Lookup Series Artist",
+      trackName: "Series Lookup Song",
+      albumName: "Lookup Episode 3",
+    },
+  ]);
+  assert.equal(episodeMatch?.file?.path, seriesPaths[1]);
+  assert.equal(missingEpisode, null);
+
+  const versionedArtist = upsertLibraryArtist({
+    identityKey: "lookup-artist:versioned-feature",
+    name: "Lookup Versioned Artist",
+  });
+  const addVersionedTrack = (key: string, title: string, albumTitle: string) => {
+    const album = upsertLibraryAlbum({
+      identityKey: `lookup-album:${key}`,
+      artistId: versionedArtist.id,
+      title: albumTitle,
+      albumArtist: versionedArtist.name,
+    });
+    const track = upsertLibraryTrack({
+      identityKey: `lookup-track:${key}`,
+      title,
+      artistName: versionedArtist.name,
+    });
+    linkLibraryAlbumTrack({ albumId: album.id, trackId: track.id, trackNumber: 1 });
+    const filePath = `/lookup/${key}.flac`;
+    upsertLibraryMediaFile({
+      trackId: track.id,
+      albumId: album.id,
+      source: "aurral",
+      path: filePath,
+      format: "flac",
+      available: true,
+    });
+    return filePath;
+  };
+  addVersionedTrack(
+    "versioned-feature-studio",
+    "Versioned Lookup Song",
+    "Versioned Lookup Studio Album",
+  );
+  const livePath = addVersionedTrack(
+    "versioned-feature-live",
+    "Versioned Lookup Song (Live)",
+    "Versioned Lookup Live Album",
+  );
+  const [liveMatch] = resolveLibraryTracks([
+    {
+      artistName: versionedArtist.name,
+      trackName: "Versioned Lookup Song feat. Lookup Guest (Live)",
+    },
+  ]);
+  assert.equal(liveMatch?.file?.path, livePath);
+
+  addVersionedTrack(
+    "exact-versioned-feature-studio",
+    "Exact Versioned Lookup Song",
+    "Exact Versioned Lookup Studio Album",
+  );
+  addVersionedTrack(
+    "exact-versioned-feature-live",
+    "Exact Versioned Lookup Song (Live)",
+    "Exact Versioned Lookup Live Album",
+  );
+  const exactFeatureLivePath = addVersionedTrack(
+    "exact-versioned-feature-exact-live",
+    "Exact Versioned Lookup Song (feat. Lookup Guest) (Live)",
+    "Exact Versioned Lookup Feature Live Album",
+  );
+  const [exactFeatureLiveMatch] = resolveLibraryTracks([
+    {
+      artistName: versionedArtist.name,
+      trackName: "Exact Versioned Lookup Song (feat. Lookup Guest) (Live)",
+    },
+  ]);
+  assert.equal(exactFeatureLiveMatch?.file?.path, exactFeatureLivePath);
+
+  const rawExactPath = addLookupTrack({
+    key: "raw-exact-credit-title",
+    artistName: "Lookup Raw Exact Artist",
+    title: "\u{2661} (Remastered 2011)",
+    albumTitle: "Raw Exact Lookup Album",
+  });
+  const [rawExactMatch] = resolveLibraryTracks([
+    {
+      artistName: "Lookup Raw Exact Artist",
+      trackName: "\u{2661} (Remastered 2011)",
+    },
+  ]);
+  assert.equal(rawExactMatch?.file?.path, rawExactPath);
 });
 
 test("playlist entries resolve a featured library track by its performer or album owner", async (t: import("vite-plus/test").TestContext) => {
@@ -573,6 +904,50 @@ test("playlist entries resolve a featured library track by its performer or albu
   assert.deepEqual(subsonic.getStarredWithLibrary(user).songIds, [
     idFor("song", libraryTrack.identityKey),
   ]);
+});
+
+test("a flow song keeps its Subsonic id when the next flow run replaces its job", async () => {
+  const { downloadTracker } =
+    await import("../../backend/services/downloadJobs/downloadTracker.ts");
+  const { flowPlaylistConfig } =
+    await import("../../backend/services/playlists/flowPlaylistConfig.ts");
+  const user = createTestUser("subsonic-flow-stable-id", "admin");
+  const flow = flowPlaylistConfig.createFlow({
+    name: "Stable Id Flow",
+    size: 1,
+    ownerUserId: user.id,
+  });
+  flowPlaylistConfig.setEnabled(flow.id, true);
+  const runWith = (filePath: string) => {
+    const jobId = requireFixture(
+      downloadTracker.addJob(
+        {
+          artistName: "Stable Artist",
+          albumName: "Stable Album",
+          trackName: "Stable Song",
+          trackMbid: "5f3f2d1a-1f14-4e2b-9c3a-6d1a2f6a0c11",
+        },
+        flow.id,
+      ),
+    );
+    downloadTracker.setDone(jobId, filePath, "Stable Album");
+    return jobId;
+  };
+
+  const firstJobId = runWith("/flows/stable-first.flac");
+  const firstEntry = subsonic.getSubsonicPlaylist(`flow:${flow.id}`, user)?.entry[0];
+  assert.ok(firstEntry != null);
+  assert.equal(subsonic.getSong(firstEntry.id, user)?.title, "Stable Song");
+
+  // The next run picks the same song again and replaces the run's jobs.
+  runWith("/flows/stable-second.flac");
+  downloadTracker.removeJob(firstJobId);
+  assert.ok(downloadTracker.getJob(firstJobId) == null);
+
+  const secondEntry = subsonic.getSubsonicPlaylist(`flow:${flow.id}`, user)?.entry[0];
+  assert.ok(secondEntry != null);
+  assert.equal(secondEntry.id, firstEntry.id);
+  assert.equal(subsonic.getSong(firstEntry.id, user)?.title, "Stable Song");
 });
 
 test("keeping a flow track moves its file into the Library, even under another playlist's locks", async () => {
@@ -740,16 +1115,14 @@ test("a Subsonic playlist reuses the album owner's Library job for a featured so
     [[libraryJobId, "Job Owner"]],
   );
   assert.deepEqual(
-    playlist.tracks.map((track) => [track.artistName, track.canonicalJobId]),
-    [["Job Owner", libraryJobId]],
+    playlist.tracks.map((track) => [track.artistName, track.libraryTrackId, track.canonicalJobId]),
+    [["Job Owner", libraryTrack.id, undefined]],
   );
 });
 
 test("a Subsonic playlist reuses a Library file tagged with release and release group MBIDs", async (t: import("vite-plus/test").TestContext) => {
   const { scanMusicRoot } = await import("../../backend/services/libraryFileScanner.ts");
   const { getLibrary } = await import("../../backend/services/libraryQueryService.ts");
-  const { downloadTracker } =
-    await import("../../backend/services/downloadJobs/downloadTracker.ts");
   const { playlistManager } = await import("../../backend/services/playlists/playlistManager.ts");
   vi.spyOn(playlistManager, "requestPlaylistSync").mockImplementation(() => {});
   vi.spyOn(playlistManager, "scheduleScanLibrary").mockReturnValue(0);
@@ -791,8 +1164,11 @@ test("a Subsonic playlist reuses a Library file tagged with release and release 
   });
   assert.ok(playlist != null);
 
-  const job = downloadTracker.getJob(playlist.tracks[0]?.canonicalJobId);
+  const { staticPlaylistJobs } = await import("../../backend/services/playlists/playlistJobs.ts");
+  const job = staticPlaylistJobs(playlist)[0];
   assert.deepEqual([job?.status, job?.finalPath], ["done", file]);
+  assert.equal(playlist.tracks[0]?.libraryTrackId, libraryTrack.id);
+  assert.equal(playlist.tracks[0]?.canonicalJobId, undefined);
 });
 
 test("favorite reads preserve shared relationships, media filters, and user isolation", async () => {
@@ -852,7 +1228,10 @@ test("favorite reads preserve shared relationships, media filters, and user isol
     assert.ok(existing != null);
     assert.deepEqual(
       result.starred.song.map((song) => song.id),
-      [idFor("song", existing.identity_key)],
+      [
+        idFor("song", existing.identity_key),
+        idFor("album-song", `${guestAlbum.id}:${existing.identity_key}`),
+      ],
     );
     assert.deepEqual(
       result.starred.album.map((album) => album.id),
@@ -1401,4 +1780,981 @@ test("albums report their release types, preferring MusicBrainz over the file's 
     "remix",
   ]);
   assert.equal(releaseTypes("untyped", null), undefined);
+});
+
+const compilationArtist = "Compilation Copies";
+
+function addSharedRecording({ root = "/test/copies" }: { root?: string } = {}) {
+  const artist = upsertLibraryArtist({
+    identityKey: "copies:artist",
+    name: compilationArtist,
+  });
+  const addCopies = (
+    title: string,
+    songs: { key: string; title: string; track: number }[],
+    genre: string | null = null,
+  ) => {
+    const album = upsertLibraryAlbum({
+      metadata: genre ? { genre } : null,
+      identityKey: `copies:album:${title}`,
+      releaseGroupMbid: `copies-release-group-${title}`,
+      artistId: artist.id,
+      title,
+      albumArtist: artist.name,
+    });
+    for (const song of songs) {
+      const track = upsertLibraryTrack({
+        identityKey: song.key,
+        title: song.title,
+        artistName: artist.name,
+      });
+      linkLibraryAlbumTrack({ albumId: album.id, trackId: track.id, trackNumber: song.track });
+      upsertLibraryMediaFile({
+        albumId: album.id,
+        trackId: track.id,
+        source: "lidarr",
+        path: `${root}/${title}/${song.title}.flac`,
+        format: "flac",
+        available: true,
+      });
+    }
+    return album;
+  };
+  const shared = { key: "copies:me @ the zoo/1: part 1", title: "Copied Anthem" };
+  const studio = addCopies("Zenith", [
+    { ...shared, track: 2 },
+    { key: "copies:studio-only", title: "Copied Ballad", track: 1 },
+  ]);
+  const compilation = addCopies("Anthology", [{ ...shared, track: 9 }], "Copied Jazz");
+  const unowned = upsertLibraryAlbum({
+    identityKey: "copies:album:unowned",
+    artistId: artist.id,
+    title: "Missing",
+  });
+  const sharedTrack = upsertLibraryTrack({ identityKey: shared.key, title: shared.title });
+  linkLibraryAlbumTrack({ albumId: unowned.id, trackId: sharedTrack.id, trackNumber: 4 });
+  linkLibraryAlbumTrack({
+    albumId: studio.id,
+    trackId: sharedTrack.id,
+    discNumber: 2,
+    trackNumber: 5,
+  });
+  return {
+    studio,
+    compilation,
+    artist,
+    plainId: idFor("song", shared.key),
+    key: shared.key,
+    remove: () => {
+      const albums = [studio.id, compilation.id, unowned.id];
+      for (const id of albums) {
+        db.prepare("DELETE FROM library_media_files WHERE album_id = ?").run(id);
+        db.prepare("DELETE FROM library_albums WHERE id = ?").run(id);
+      }
+      db.prepare("DELETE FROM library_tracks WHERE identity_key LIKE 'copies:%'").run();
+      db.prepare("DELETE FROM library_artists WHERE id = ?").run(artist.id);
+      db.prepare("DELETE FROM users WHERE username = 'subsonic-album-copies'").run();
+    },
+  };
+}
+
+const songsOf = (album: { identity_key: string }, user?: ReturnType<typeof createTestUser>) =>
+  requireFixture(getAlbum(idFor("album", album.identity_key), user)).song;
+
+test("a recording on several albums has its own song id on each, and every id resolves to its album", () => {
+  const { studio, compilation, plainId, key, remove } = addSharedRecording();
+  try {
+    const onStudio = songsOf(studio);
+    const onCompilation = songsOf(compilation);
+    assert.deepEqual(
+      onStudio.map((song) => song.title),
+      ["Copied Ballad", "Copied Anthem"],
+    );
+    const studioCopy = requireFixture(onStudio[1]);
+    const compilationCopy = requireFixture(onCompilation[0]);
+    assert.deepEqual(
+      onStudio.map((song) => song.id),
+      [idFor("song", "copies:studio-only"), plainId],
+    );
+    assert.equal(compilationCopy.id, idFor("album-song", `${compilation.id}:${key}`));
+    assert.equal(compilationCopy.path, compilationCopy.id);
+    assert.equal(new Set([...onStudio, ...onCompilation].map((song) => song.id)).size, 3);
+
+    for (const [copy, album, track] of [
+      [studioCopy, studio, 2],
+      [compilationCopy, compilation, 9],
+    ] as const) {
+      assert.deepEqual(getSong(copy.id), copy);
+      assert.equal(copy.albumId, idFor("album", album.identity_key));
+      assert.equal(copy.parent, copy.albumId);
+      assert.equal(copy.coverArt, copy.albumId);
+      assert.equal(copy.track, track);
+      assert.equal(
+        resolveStreamPath(copy.id, undefined),
+        `/test/copies/${album.title}/Copied Anthem.flac`,
+      );
+      assert.equal(getSong(decodeURIComponent(copy.id))?.id, copy.id);
+    }
+    assert.equal(getSong(`song:${encodeURIComponent(key)}`)?.id, plainId);
+
+    const albumOf = new Map([studioCopy, compilationCopy].map((copy) => [copy.id, copy.albumId]));
+    const elsewhere = [
+      ...subsonic.getRandomSongs({ size: "500" }),
+      ...subsonic.getTopSongs(compilationArtist, { count: "500" }),
+    ].filter((song) => song.title === "Copied Anthem");
+    assert.equal(elsewhere.length, 2);
+    for (const song of elsewhere) assert.equal(song.albumId, albumOf.get(song.id));
+    assert.deepEqual(subsonic.getSongsByGenre("Copied Jazz"), [compilationCopy]);
+    assert.deepEqual(subsonic.getRandomSongs({ size: "500", genre: "Copied Jazz" }), [
+      compilationCopy,
+    ]);
+
+    db.prepare("UPDATE library_media_files SET available = 0 WHERE album_id = ?").run(studio.id);
+    assert.equal(songsOf(compilation)[0]?.id, plainId);
+    assert.equal(getSong(plainId)?.album, "Anthology");
+    assert.equal(getSong(compilationCopy.id)?.album, "Anthology");
+    db.prepare("UPDATE library_media_files SET available = 1 WHERE album_id = ?").run(studio.id);
+    db.prepare("UPDATE library_media_files SET available = 0 WHERE album_id = ?").run(
+      compilation.id,
+    );
+    assert.equal(getSong(compilationCopy.id)?.id, plainId);
+    assert.equal(
+      resolveStreamPath(compilationCopy.id, undefined),
+      "/test/copies/Zenith/Copied Anthem.flac",
+    );
+    for (const id of ["album-song:", "album-song:1", "album-song:x:y", "album-song:1:copies:none"])
+      assert.equal(getSong(id), null);
+  } finally {
+    remove();
+  }
+});
+
+test.each(["", "Copied", "Copied Anthem", "copied ballad"])(
+  "searching %j pages through each song once, or each album copy with no query",
+  (query) => {
+    const { studio, compilation, remove } = addSharedRecording();
+    const copies = [...songsOf(studio), ...songsOf(compilation)].filter(
+      (song) => query !== "copied ballad" || song.title === "Copied Ballad",
+    );
+    const expected = copies
+      .filter((song) => query !== "Copied Anthem" || song.title === "Copied Anthem")
+      .filter((song) => !query || song.id.startsWith("song:"))
+      .map((song) => song.id)
+      .sort();
+    try {
+      const search = (songCount: number, songOffset: number) =>
+        subsonic
+          .searchLibrary(query, { songCount: String(songCount), songOffset: String(songOffset) })
+          .song.map((song) => song.id);
+      const all = search(500, 0);
+      assert.deepEqual(all.filter((id) => copies.some((song) => song.id === id)).sort(), expected);
+      assert.equal(new Set(all).size, all.length);
+      for (const pageSize of [1, 2]) {
+        const paged: string[] = [];
+        for (let offset = 0; ; offset += pageSize) {
+          const page = search(pageSize, offset);
+          paged.push(...page);
+          if (page.length < pageSize) break;
+        }
+        assert.deepEqual(paged, all);
+      }
+      for (const song of subsonic.searchLibrary(query, { songCount: "500" }).song) {
+        assert.deepEqual(getSong(song.id), song);
+      }
+    } finally {
+      remove();
+    }
+  },
+);
+
+test("stars, ratings, and radio stay on the recording whichever copy a client names", async () => {
+  const { studio, compilation, plainId, key, remove } = addSharedRecording();
+  const user = createTestUser("subsonic-album-copies");
+  try {
+    const scopedId = requireFixture(songsOf(compilation)[0]).id;
+    const copies = () => [songsOf(studio, user)[1], songsOf(compilation, user)[0]];
+    const starRows = () =>
+      db
+        .prepare("SELECT entity_kind, entity_key FROM subsonic_stars WHERE user_id = ?")
+        .all(user.id);
+    for (const [starred, unstarred] of [
+      [scopedId, plainId],
+      [plainId, scopedId],
+    ] as const) {
+      assert.equal(await starMany(user, [starred]), true);
+      assert.deepEqual(starRows(), [{ entity_kind: "song", entity_key: key }]);
+      assert.equal(
+        copies().every((song) => song?.starred),
+        true,
+      );
+      assert.deepEqual(
+        subsonic.getStarred(user).song,
+        copies().map((song) => song),
+      );
+      const favorites = subsonic.getLibraryFavorites(user);
+      assert.deepEqual(favorites.songIds, [plainId]);
+      assert.equal(favorites.library.tracks.length, 1);
+      assert.deepEqual(favorites.playlistSongs, []);
+      assert.ok(subsonic.unstarMany(user, [unstarred]));
+      assert.deepEqual(starRows(), []);
+    }
+    assert.equal(subsonic.setRating(user, scopedId, 4), true);
+    assert.deepEqual(
+      copies().map((song) => song?.userRating),
+      [4, 4],
+    );
+    assert.equal(subsonic.setRating(user, plainId, 0), true);
+    assert.deepEqual(
+      copies().map((song) => song?.userRating),
+      [undefined, undefined],
+    );
+    assert.deepEqual(
+      (await subsonic.getSimilarSongs(scopedId, {}, user)).map((song) => song.id).sort(),
+      (await subsonic.getSimilarSongs(plainId, {}, user)).map((song) => song.id).sort(),
+    );
+    const listed = new Map(
+      [...songsOf(studio, user), ...songsOf(compilation, user)].map((song) => [song.id, song]),
+    );
+    for (const song of [
+      ...subsonic.getRandomSongs({ size: "500" }, user),
+      ...getTopSongs(compilationArtist, {}, user),
+    ]) {
+      if (song.artist === compilationArtist) assert.deepEqual(song, listed.get(song.id));
+    }
+  } finally {
+    remove();
+  }
+});
+
+test("play queues and playlists keep the album copy a client put in them", async () => {
+  const { playlistManager } = await import("../../backend/services/playlists/playlistManager.ts");
+  vi.spyOn(playlistManager, "requestPlaylistSync").mockImplementation(() => {});
+  vi.spyOn(playlistManager, "scheduleScanLibrary").mockReturnValue(0);
+  const copiesRoot = path.join(isolatedState.dataDir, "copies");
+  for (const albumTitle of ["Anthology", "Zenith"]) {
+    await mkdir(path.join(copiesRoot, albumTitle), { recursive: true });
+    await writeFile(path.join(copiesRoot, albumTitle, "Copied Anthem.flac"), "audio");
+  }
+  const { compilation, plainId, remove, key } = addSharedRecording({ root: copiesRoot });
+  const user = createTestUser("subsonic-album-copies", "admin");
+  const { savePlayQueue, getPlayQueue, getPlayQueueByIndex } =
+    await import("../../backend/services/playQueueService.ts");
+  let playlistId: string | undefined;
+  try {
+    const scopedId = requireFixture(songsOf(compilation)[0]).id;
+    const save = () =>
+      savePlayQueue(user, {
+        ids: [plainId, scopedId],
+        current: scopedId,
+        position: 1000,
+        changedBy: "test",
+      });
+    save();
+    const queue = getPlayQueue(user);
+    assert.deepEqual(
+      queue.entry.map((song) => [song.id, song.album]),
+      [
+        [plainId, "Zenith"],
+        [scopedId, "Anthology"],
+      ],
+    );
+    assert.equal(queue.current, scopedId);
+
+    const playlist = requireFixture(
+      await subsonic.createSubsonicPlaylist(user, {
+        name: "Album Copies",
+        songIds: [scopedId, plainId],
+      }),
+    );
+    playlistId = playlist.id;
+    assert.deepEqual(
+      playlist.tracks.map((track) => track.albumName),
+      ["Anthology", "Zenith"],
+    );
+    assert.deepEqual(
+      requireFixture(subsonic.getSubsonicPlaylist(idFor("shared", playlist.id), user)).entry.map(
+        (song) => [song.id, song.album],
+      ),
+      [
+        [scopedId, "Anthology"],
+        [plainId, "Zenith"],
+      ],
+    );
+
+    const trackId = requireFixture(
+      db
+        .prepare<[string], { id: number }>("SELECT id FROM library_tracks WHERE identity_key = ?")
+        .get(key),
+    ).id;
+    libraryStore.rekeyLibraryTrack(trackId, "copies:rekeyed");
+    assert.deepEqual(
+      getPlayQueue(user).entry.map((song) => song.id),
+      [idFor("song", "copies:rekeyed"), idFor("album-song", `${compilation.id}:copies:rekeyed`)],
+    );
+
+    db.prepare("UPDATE library_media_files SET available = 0 WHERE album_id = ?").run(
+      compilation.id,
+    );
+    const fallback = getPlayQueueByIndex(user);
+    assert.equal(fallback.entry[1]?.album, "Zenith");
+    assert.equal(fallback.currentIndex, 1);
+  } finally {
+    if (playlistId) await subsonic.deleteSubsonicPlaylist(user, `shared:${playlistId}`);
+    remove();
+  }
+});
+
+test("Subsonic compilation songs resolve the performer's real artist ID and playlist tag refresh updates performer MBIDs", () => {
+  const vaMbid = "89ad4ac3-39f7-470e-963a-56509c546377";
+  const cartiMbid = "2baf3276-ed6a-4349-8d2e-f4601e7b2167";
+  const va = libraryStore.upsertLibraryArtist({
+    identityKey: `mbid:${vaMbid}`,
+    mbid: vaMbid,
+    name: "Various Artists",
+  });
+  const carti = libraryStore.upsertLibraryArtist({
+    identityKey: "artist:custom-carti",
+    mbid: cartiMbid,
+    name: "Playboi Carti",
+  });
+  const cartiAlbum = libraryStore.upsertLibraryAlbum({
+    identityKey: "release-group:55555555-5555-4555-8555-555555555554",
+    artistId: carti.id,
+    title: "Whole Lotta Red",
+  });
+  const cartiOwnTrack = libraryStore.upsertLibraryTrack({
+    identityKey: "recording:66666666-6666-4666-8666-666666666665",
+    title: "Rockstar Made",
+    artistName: "Playboi Carti",
+    artistMbids: [cartiMbid],
+  });
+  libraryStore.linkLibraryAlbumTrack({
+    albumId: cartiAlbum.id,
+    trackId: cartiOwnTrack.id,
+    trackNumber: 1,
+  });
+  libraryStore.upsertLibraryMediaFile({
+    trackId: cartiOwnTrack.id,
+    albumId: cartiAlbum.id,
+    source: "aurral",
+    path: "/test/subsonic-carti/01.flac",
+    format: "flac",
+    available: true,
+  });
+  const comp = libraryStore.upsertLibraryAlbum({
+    identityKey: "release-group:55555555-5555-4555-8555-555555555555",
+    artistId: va.id,
+    title: "GTA VI Soundtrack",
+    albumArtist: "Various Artists",
+  });
+  const track = libraryStore.upsertLibraryTrack({
+    identityKey: "recording:66666666-6666-4666-8666-666666666666",
+    mbid: "66666666-6666-4666-8666-666666666666",
+    title: "AHH YEA",
+    artistName: "Playboi Carti",
+    artistMbids: [cartiMbid],
+  });
+  const untagged = libraryStore.upsertLibraryTrack({
+    identityKey: "recording:77777777-7777-4777-8777-777777777777",
+    title: "Untagged Cut",
+    artistName: "Mystery Performer",
+  });
+  libraryStore.linkLibraryAlbumTrack({ albumId: comp.id, trackId: track.id, trackNumber: 1 });
+  libraryStore.linkLibraryAlbumTrack({ albumId: comp.id, trackId: untagged.id, trackNumber: 2 });
+  const taggedPath = "/test/subsonic-va/01.flac";
+  const untaggedPath = "/test/subsonic-va/02.flac";
+  libraryStore.upsertLibraryMediaFile({
+    trackId: track.id,
+    albumId: comp.id,
+    source: "aurral",
+    path: taggedPath,
+    format: "flac",
+    available: true,
+  });
+  libraryStore.upsertLibraryMediaFile({
+    trackId: untagged.id,
+    albumId: comp.id,
+    source: "aurral",
+    path: untaggedPath,
+    format: "flac",
+    available: true,
+  });
+
+  const resolved = subsonic.resolveSong(idFor("song", track.identity_key));
+  assert.ok(resolved != null);
+  assert.equal(resolved.song.artist, "Playboi Carti");
+  assert.equal(resolved.song.artists[0]?.musicBrainzId, cartiMbid);
+  assert.equal(resolved.song.artists[0]?.id, idFor("artist", carti.identity_key));
+  assert.equal(resolved.artistMbid, cartiMbid);
+  const artistPage = subsonic.getArtist(resolved.song.artists[0].id);
+  assert.equal(artistPage?.name, "Playboi Carti");
+
+  assert.deepEqual(Object.fromEntries(libraryTagsByPath([taggedPath, untaggedPath])), {
+    [taggedPath]: {
+      trackName: "AHH YEA",
+      artistName: "Playboi Carti",
+      albumName: "GTA VI Soundtrack",
+      libraryTrackId: track.id,
+      libraryAlbumId: comp.id,
+      libraryArtistId: va.id,
+      artistMbid: cartiMbid,
+      artistMbids: [cartiMbid],
+    },
+    [untaggedPath]: {
+      trackName: "Untagged Cut",
+      artistName: "Mystery Performer",
+      albumName: "GTA VI Soundtrack",
+      libraryTrackId: untagged.id,
+      libraryAlbumId: comp.id,
+      libraryArtistId: va.id,
+      artistMbid: null,
+    },
+  });
+});
+
+test("Subsonic songs expose each credited artist separately with resolvable artist IDs", () => {
+  const adiMbid = "12121212-1212-4121-8121-121212121212";
+  const screwMbid = "34343434-3434-4343-8343-343434343434";
+  const sharedMbid = "56565656-5656-4565-8565-565656565656";
+  const tylerMbid = "78787878-7878-4787-8787-787878787878";
+  const simonMbid = "90909090-9090-4909-8909-909090909090";
+  const missingGuestMbid = "91919191-9191-4919-8919-919191919191";
+  const missingDuoMbid = "92929292-9292-4929-8929-929292929292";
+  const bjorkMbid = "93939393-9393-4939-8939-939393939393";
+  const scannedLeftMbid = "94949494-9494-4949-8949-949494949494";
+  const scannedRightMbid = "95959595-9595-4959-8959-959595959595";
+  const unopenableMbid = "96969696-9696-4969-8969-969696969696";
+  const conflictingScrewMbid = "97979797-9797-4979-8979-979797979797";
+  const albumTagOnlyLeftMbid = "98989898-9898-4989-8989-989898989898";
+  const albumTagOnlyRightMbid = "99999999-9999-4999-8999-999999999998";
+
+  const adi = libraryStore.upsertLibraryArtist({
+    identityKey: `mbid:${adiMbid}`,
+    mbid: adiMbid,
+    name: "Adi T",
+  });
+  const screw = libraryStore.upsertLibraryArtist({
+    identityKey: "artist:custom-screw",
+    mbid: screwMbid,
+    name: "SCREW",
+  });
+  const sharedOnly = libraryStore.upsertLibraryArtist({
+    identityKey: `mbid:${sharedMbid}`,
+    mbid: sharedMbid,
+    name: "Shared Co-Artist",
+  });
+  const tyler = libraryStore.upsertLibraryArtist({
+    identityKey: `mbid:${tylerMbid}`,
+    mbid: tylerMbid,
+    name: "Tyler, the Creator",
+  });
+  const simonGarfunkel = libraryStore.upsertLibraryArtist({
+    identityKey: `mbid:${simonMbid}`,
+    mbid: simonMbid,
+    name: "Simon & Garfunkel",
+  });
+  const bjork = libraryStore.upsertLibraryArtist({
+    identityKey: `mbid:${bjorkMbid}`,
+    mbid: bjorkMbid,
+    name: "Björk",
+  });
+  const scannedJoint = libraryStore.upsertLibraryArtist({
+    identityKey: "artist:scanned-collab-duo",
+    name: "Scanned One & Scanned Two",
+  });
+  const unopenableShadow = libraryStore.upsertLibraryArtist({
+    identityKey: "artist:unopenable-scanned-one",
+    name: "Scanned One",
+  });
+  const unopenableMbidArtist = libraryStore.upsertLibraryArtist({
+    identityKey: "artist:custom-unopenable-mbid",
+    mbid: unopenableMbid,
+    name: "Empty MBID Artist",
+  });
+
+  const adiAlbum = libraryStore.upsertLibraryAlbum({
+    identityKey: "multi-artist:album:adi",
+    artistId: adi.id,
+    title: "Liquor Store EP",
+    albumArtist: "Adi T",
+  });
+  libraryStore.setLibraryAlbumCredits(adiAlbum.id, [adiMbid, sharedMbid]);
+
+  const screwAlbum = libraryStore.upsertLibraryAlbum({
+    identityKey: "multi-artist:album:screw",
+    artistId: screw.id,
+    title: "Screw Solo",
+    albumArtist: "SCREW",
+  });
+  const tylerAlbum = libraryStore.upsertLibraryAlbum({
+    identityKey: "multi-artist:album:tyler",
+    artistId: tyler.id,
+    title: "IGOR",
+    albumArtist: "Tyler, the Creator",
+  });
+  const simonAlbum = libraryStore.upsertLibraryAlbum({
+    identityKey: "multi-artist:album:simon",
+    artistId: simonGarfunkel.id,
+    title: "Bridge Over Troubled Water",
+    albumArtist: "Simon & Garfunkel",
+  });
+  const bjorkAlbum = libraryStore.upsertLibraryAlbum({
+    identityKey: "multi-artist:album:bjork",
+    artistId: bjork.id,
+    title: "Homogenic",
+    albumArtist: "Björk",
+  });
+  const scannedCollabAlbum = libraryStore.upsertLibraryAlbum({
+    identityKey: "multi-artist:album:scanned-collab",
+    artistId: scannedJoint.id,
+    title: "Collab Tape",
+    albumArtist: "Scanned One & Scanned Two",
+    metadata: {
+      tags: {
+        albumArtists: ["Scanned One", "Scanned Two"],
+        mbAlbumArtistId: [scannedLeftMbid, scannedRightMbid],
+      },
+    },
+  });
+  libraryStore.setLibraryAlbumCredits(scannedCollabAlbum.id, [scannedLeftMbid, scannedRightMbid]);
+  const unnamedCreditsAlbum = libraryStore.upsertLibraryAlbum({
+    identityKey: "multi-artist:album:unnamed-credits",
+    artistId: scannedJoint.id,
+    title: "Unnamed Credits Comp",
+    albumArtist: "Scanned One & Scanned Two",
+    metadata: { tags: { mbAlbumArtistId: [scannedLeftMbid, scannedRightMbid] } },
+  });
+  libraryStore.setLibraryAlbumCredits(unnamedCreditsAlbum.id, [scannedLeftMbid, scannedRightMbid]);
+  const singleTrackCreditCollabAlbum = libraryStore.upsertLibraryAlbum({
+    identityKey: "multi-artist:album:album-tags-only",
+    artistId: scannedJoint.id,
+    title: "Album Tag Duo",
+    albumArtist: "Alpha & Beta",
+    metadata: {
+      tags: {
+        albumArtists: ["Alpha", "Beta"],
+        mbAlbumArtistId: [albumTagOnlyLeftMbid, albumTagOnlyRightMbid],
+      },
+    },
+  });
+  libraryStore.setLibraryAlbumCredits(singleTrackCreditCollabAlbum.id, [
+    albumTagOnlyLeftMbid,
+    albumTagOnlyRightMbid,
+  ]);
+
+  const addPlayableTrack = (
+    albumId: number,
+    trackNumber: number,
+    options: Parameters<typeof libraryStore.upsertLibraryTrack>[0],
+  ) => {
+    const track = libraryStore.upsertLibraryTrack(options);
+    libraryStore.linkLibraryAlbumTrack({ albumId, trackId: track.id, trackNumber });
+    libraryStore.upsertLibraryMediaFile({
+      albumId,
+      trackId: track.id,
+      source: "aurral",
+      path: `/test/multi-artist/${options.identityKey}.flac`,
+      format: "flac",
+      available: true,
+    });
+    return track;
+  };
+
+  const taggedTrack = addPlayableTrack(adiAlbum.id, 1, {
+    identityKey: "multi-artist:track:tagged",
+    title: "LIQUOR STORE",
+    artistName: "Adi T, SCREW",
+    artistMbids: [adiMbid, screwMbid],
+    metadata: { tags: { artist: "Adi T", artists: ["Adi T", "SCREW"] } },
+  });
+  const creditsNoMbidTrack = addPlayableTrack(adiAlbum.id, 2, {
+    identityKey: "multi-artist:track:credits",
+    title: "AFTER HOURS",
+    artistName: "Adi T & SCREW",
+    metadata: { credits: ["Adi T", "SCREW"] },
+  });
+  const partialMbidTrack = addPlayableTrack(adiAlbum.id, 3, {
+    identityKey: "multi-artist:track:guest",
+    title: "GUEST VERSE",
+    artistName: "Adi T feat. Guest MC",
+    artistMbids: [adiMbid],
+    metadata: { tags: { artists: ["Adi T", "Guest MC"] } },
+  });
+  const mbidsOnlyTrack = addPlayableTrack(adiAlbum.id, 4, {
+    identityKey: "multi-artist:track:mbids-only",
+    title: "MBIDS ONLY",
+    artistName: "Adi T, Shared Co-Artist",
+    artistMbids: [adiMbid, sharedMbid],
+  });
+  const screwSoloTrack = addPlayableTrack(screwAlbum.id, 1, {
+    identityKey: "multi-artist:track:screw-solo",
+    title: "Solo Cut",
+    artistName: "SCREW",
+    artistMbids: [screwMbid],
+  });
+  const tylerTrack = addPlayableTrack(tylerAlbum.id, 1, {
+    identityKey: "multi-artist:track:tyler",
+    title: "EARFQUAKE",
+    artistName: "Tyler, the Creator",
+    artistMbids: [tylerMbid],
+  });
+  const reversedMbidsTrack = addPlayableTrack(adiAlbum.id, 5, {
+    identityKey: "multi-artist:track:reversed-mbids",
+    title: "REVERSED ORDER",
+    artistName: "Adi T, SCREW",
+    artistMbids: [screwMbid, adiMbid],
+    metadata: { tags: { artists: ["Adi T", "SCREW"] } },
+  });
+  const knownAmpersandTrack = addPlayableTrack(adiAlbum.id, 6, {
+    identityKey: "multi-artist:track:simon-guest",
+    title: "KNOWN DUO GUEST",
+    artistName: "Simon & Garfunkel, Guest",
+    artistMbids: [simonMbid, missingGuestMbid],
+  });
+  const ambiguousAmpersandTrack = addPlayableTrack(adiAlbum.id, 7, {
+    identityKey: "multi-artist:track:ambiguous-duo",
+    title: "AMBIGUOUS DUO GUEST",
+    artistName: "Hall & Oates, Guest",
+    artistMbids: [missingDuoMbid, missingGuestMbid],
+  });
+  const unicodeNameTrack = addPlayableTrack(adiAlbum.id, 8, {
+    identityKey: "multi-artist:track:unicode-case",
+    title: "UNICODE COLLAB",
+    artistName: "Adi T, björk",
+    metadata: { credits: ["Adi T", "björk"] },
+  });
+  const bjorkSoloTrack = addPlayableTrack(bjorkAlbum.id, 1, {
+    identityKey: "multi-artist:track:bjork-solo",
+    title: "Jóga",
+    artistName: "Björk",
+    artistMbids: [bjorkMbid],
+  });
+  const simonSoloTrack = addPlayableTrack(simonAlbum.id, 1, {
+    identityKey: "multi-artist:track:simon-solo",
+    title: "The Boxer",
+    artistName: "Simon & Garfunkel",
+    artistMbids: [simonMbid],
+  });
+  const blankArtistNameTrack = addPlayableTrack(adiAlbum.id, 9, {
+    identityKey: "multi-artist:track:blank-artist-name",
+    title: "NO ARTIST NAME",
+    artistName: null,
+    metadata: { credits: ["Adi T", "SCREW"] },
+  });
+  const unopenableMbidTrack = addPlayableTrack(adiAlbum.id, 10, {
+    identityKey: "multi-artist:track:unopenable-mbid",
+    title: "UNOPENABLE MBID",
+    artistName: "Adi T, Empty MBID Artist",
+    artistMbids: [adiMbid, unopenableMbid],
+  });
+  const conflictingMbidTrack = addPlayableTrack(adiAlbum.id, 11, {
+    identityKey: "multi-artist:track:conflicting-mbid",
+    title: "CONFLICTING MBID",
+    artistName: "Adi T, SCREW",
+    artistMbids: [adiMbid, conflictingScrewMbid],
+    metadata: { tags: { artists: ["Adi T", "SCREW"] } },
+  });
+  const conflictingPartialMbidTrack = addPlayableTrack(adiAlbum.id, 12, {
+    identityKey: "multi-artist:track:conflicting-partial-mbid",
+    title: "CONFLICTING PARTIAL MBID",
+    artistName: "Adi T, SCREW",
+    artistMbids: [conflictingScrewMbid],
+    metadata: { tags: { artists: ["Adi T", "SCREW"] } },
+  });
+  const scannedCollabTrack = addPlayableTrack(scannedCollabAlbum.id, 1, {
+    identityKey: "multi-artist:track:scanned-collab",
+    title: "SCANNED COLLAB",
+    artistName: "Scanned One, Scanned Two",
+    artistMbids: [scannedLeftMbid, scannedRightMbid],
+    metadata: { tags: { artists: ["Scanned One", "Scanned Two"] } },
+  });
+  const scannedAlbumCreditOnlyTrack = addPlayableTrack(scannedCollabAlbum.id, 2, {
+    identityKey: "multi-artist:track:scanned-collab-no-track-mbids",
+    title: "SCANNED ALBUM CREDITS ONLY",
+    artistName: "Scanned One, Scanned Two",
+    metadata: { tags: { artists: ["Scanned One", "Scanned Two"] } },
+  });
+  const scannedPartialTrackMbidTrack = addPlayableTrack(scannedCollabAlbum.id, 3, {
+    identityKey: "multi-artist:track:scanned-collab-partial-mbid",
+    title: "SCANNED PARTIAL TRACK MBID",
+    artistName: "Scanned One, Scanned Two",
+    artistMbids: [scannedLeftMbid],
+    metadata: { tags: { artists: ["Scanned One", "Scanned Two"] } },
+  });
+  const scannedReversedTrackMbidTrack = addPlayableTrack(scannedCollabAlbum.id, 5, {
+    identityKey: "multi-artist:track:scanned-collab-reversed-mbids",
+    title: "SCANNED REVERSED MBIDS",
+    artistName: "Scanned One, Scanned Two",
+    artistMbids: [scannedRightMbid, scannedLeftMbid],
+    metadata: { tags: { artists: ["Scanned One", "Scanned Two"] } },
+  });
+  const albumTagOnlyTrack = addPlayableTrack(singleTrackCreditCollabAlbum.id, 1, {
+    identityKey: "multi-artist:track:album-tag-only",
+    title: "SINGLE CREDIT TRACK",
+    artistName: "Alpha & Beta",
+  });
+  const unmatchedPartialTrackMbidTrack = addPlayableTrack(scannedCollabAlbum.id, 4, {
+    identityKey: "multi-artist:track:scanned-collab-unmatched-mbid",
+    title: "SCANNED UNMATCHED PARTIAL MBID",
+    artistName: "Scanned One, Scanned Two",
+    artistMbids: [conflictingScrewMbid],
+    metadata: { tags: { artists: ["Scanned One", "Scanned Two"] } },
+  });
+  const unrelatedPerformersTrack = addPlayableTrack(unnamedCreditsAlbum.id, 1, {
+    identityKey: "multi-artist:track:unrelated-performers",
+    title: "UNRELATED PERFORMERS",
+    artistName: "Other One, Other Two",
+    metadata: { tags: { artists: ["Other One", "Other Two"] } },
+  });
+
+  try {
+    const expectedAdiScrew = [
+      { id: idFor("artist", adi.identity_key), name: "Adi T", musicBrainzId: adiMbid },
+      { id: idFor("artist", screw.identity_key), name: "SCREW", musicBrainzId: screwMbid },
+    ];
+
+    const album = getAlbum(idFor("album", adiAlbum.identity_key));
+    assert.ok(album);
+    const taggedFromAlbum = album.song.find(
+      (song) => song.id === idFor("song", taggedTrack.identity_key),
+    );
+    const taggedFromSong = getSong(idFor("song", taggedTrack.identity_key));
+    for (const song of [taggedFromAlbum, taggedFromSong]) {
+      assert.ok(song);
+      assert.equal(song.artist, "Adi T, SCREW");
+      assert.deepEqual(song.artists, expectedAdiScrew);
+    }
+    assert.equal(getArtist(expectedAdiScrew[0]!.id)?.name, "Adi T");
+    assert.equal(getArtist(expectedAdiScrew[1]!.id)?.name, "SCREW");
+
+    const creditsSong = getSong(idFor("song", creditsNoMbidTrack.identity_key));
+    assert.ok(creditsSong);
+    assert.equal(creditsSong.artist, "Adi T & SCREW");
+    assert.deepEqual(creditsSong.artists, expectedAdiScrew);
+
+    const guestSong = getSong(idFor("song", partialMbidTrack.identity_key));
+    assert.ok(guestSong);
+    assert.equal(guestSong.artist, "Adi T feat. Guest MC");
+    assert.deepEqual(guestSong.artists, [
+      expectedAdiScrew[0],
+      { id: idFor("artist", "name:artist:guest mc"), name: "Guest MC", musicBrainzId: "" },
+    ]);
+
+    const mbidsOnlySong = getSong(idFor("song", mbidsOnlyTrack.identity_key));
+    assert.ok(mbidsOnlySong);
+    assert.equal(mbidsOnlySong.artist, "Adi T, Shared Co-Artist");
+    assert.deepEqual(mbidsOnlySong.artists, [
+      expectedAdiScrew[0],
+      {
+        id: idFor("artist", sharedOnly.identity_key),
+        name: "Shared Co-Artist",
+        musicBrainzId: sharedMbid,
+      },
+    ]);
+    const openedShared = getArtist(mbidsOnlySong.artists[1]!.id);
+    assert.equal(openedShared?.id, idFor("artist", sharedOnly.identity_key));
+    assert.equal(openedShared?.name, "Shared Co-Artist");
+    assert.deepEqual(
+      openedShared?.album.map((entry) => entry.name),
+      ["Liquor Store EP"],
+    );
+
+    const tylerSong = getSong(idFor("song", tylerTrack.identity_key));
+    assert.ok(tylerSong);
+    assert.deepEqual(tylerSong.artists, [
+      {
+        id: idFor("artist", tyler.identity_key),
+        name: "Tyler, the Creator",
+        musicBrainzId: tylerMbid,
+      },
+    ]);
+
+    const reversedSong = getSong(idFor("song", reversedMbidsTrack.identity_key));
+    assert.ok(reversedSong);
+    assert.deepEqual(reversedSong.artists, expectedAdiScrew);
+
+    const knownAmpersandSong = getSong(idFor("song", knownAmpersandTrack.identity_key));
+    assert.ok(knownAmpersandSong);
+    assert.deepEqual(knownAmpersandSong.artists, [
+      {
+        id: idFor("artist", simonGarfunkel.identity_key),
+        name: "Simon & Garfunkel",
+        musicBrainzId: simonMbid,
+      },
+      {
+        id: idFor("artist", `mbid:${missingGuestMbid}`),
+        name: "Guest",
+        musicBrainzId: missingGuestMbid,
+      },
+    ]);
+    assert.equal(getArtist(knownAmpersandSong.artists[0]!.id)?.name, "Simon & Garfunkel");
+    assert.equal(getArtist(knownAmpersandSong.artists[1]!.id), null);
+
+    const ambiguousSong = getSong(idFor("song", ambiguousAmpersandTrack.identity_key));
+    assert.ok(ambiguousSong);
+    assert.deepEqual(ambiguousSong.artists, [
+      {
+        id: idFor("artist", "name:artist:hall & oates, guest"),
+        name: "Hall & Oates, Guest",
+        musicBrainzId: missingDuoMbid,
+      },
+    ]);
+
+    const unicodeSong = getSong(idFor("song", unicodeNameTrack.identity_key));
+    assert.ok(unicodeSong);
+    assert.deepEqual(unicodeSong.artists, [
+      expectedAdiScrew[0],
+      {
+        id: idFor("artist", bjork.identity_key),
+        name: "björk",
+        musicBrainzId: bjorkMbid,
+      },
+    ]);
+    assert.equal(getArtist(unicodeSong.artists[1]!.id)?.name, "Björk");
+
+    const blankArtistSong = getSong(idFor("song", blankArtistNameTrack.identity_key));
+    assert.ok(blankArtistSong);
+    assert.equal(blankArtistSong.artist, "Adi T");
+    assert.deepEqual(blankArtistSong.artists, expectedAdiScrew);
+
+    const unopenableMbidSong = getSong(idFor("song", unopenableMbidTrack.identity_key));
+    assert.ok(unopenableMbidSong);
+    assert.deepEqual(unopenableMbidSong.artists, [
+      expectedAdiScrew[0],
+      {
+        id: idFor("artist", `mbid:${unopenableMbid}`),
+        name: "Empty MBID Artist",
+        musicBrainzId: unopenableMbid,
+      },
+    ]);
+    assert.equal(getArtist(unopenableMbidSong.artists[1]!.id), null);
+
+    const conflictingMbidSong = getSong(idFor("song", conflictingMbidTrack.identity_key));
+    assert.ok(conflictingMbidSong);
+    assert.deepEqual(conflictingMbidSong.artists, [
+      expectedAdiScrew[0],
+      {
+        id: idFor("artist", `mbid:${conflictingScrewMbid}`),
+        name: "SCREW",
+        musicBrainzId: conflictingScrewMbid,
+      },
+    ]);
+    assert.equal(getArtist(conflictingMbidSong.artists[1]!.id), null);
+
+    const conflictingPartialSong = getSong(idFor("song", conflictingPartialMbidTrack.identity_key));
+    assert.ok(conflictingPartialSong);
+    assert.deepEqual(conflictingPartialSong.artists, [
+      { id: idFor("artist", "name:artist:adi t"), name: "Adi T", musicBrainzId: "" },
+      { id: idFor("artist", "name:artist:screw"), name: "SCREW", musicBrainzId: "" },
+    ]);
+
+    for (const track of [
+      scannedCollabTrack,
+      scannedAlbumCreditOnlyTrack,
+      scannedPartialTrackMbidTrack,
+      scannedReversedTrackMbidTrack,
+    ]) {
+      const scannedCollabSong = getSong(idFor("song", track.identity_key));
+      assert.ok(scannedCollabSong);
+      assert.deepEqual(scannedCollabSong.artists, [
+        {
+          id: idFor("artist", `mbid:${scannedLeftMbid}`),
+          name: "Scanned One",
+          musicBrainzId: scannedLeftMbid,
+        },
+        {
+          id: idFor("artist", `mbid:${scannedRightMbid}`),
+          name: "Scanned Two",
+          musicBrainzId: scannedRightMbid,
+        },
+      ]);
+      for (const [entry, expectedName] of [
+        [scannedCollabSong.artists[0]!, "Scanned One"],
+        [scannedCollabSong.artists[1]!, "Scanned Two"],
+      ] as const) {
+        const opened = getArtist(entry.id);
+        assert.equal(opened?.id, entry.id);
+        assert.equal(opened?.name, expectedName);
+        assert.deepEqual(
+          opened?.album.map((item) => item.name),
+          ["Collab Tape", "Unnamed Credits Comp"],
+        );
+      }
+    }
+
+    const unmatchedPartialSong = getSong(
+      idFor("song", unmatchedPartialTrackMbidTrack.identity_key),
+    );
+    assert.ok(unmatchedPartialSong);
+    assert.deepEqual(unmatchedPartialSong.artists, [
+      { id: idFor("artist", "name:artist:scanned one"), name: "Scanned One", musicBrainzId: "" },
+      { id: idFor("artist", "name:artist:scanned two"), name: "Scanned Two", musicBrainzId: "" },
+    ]);
+
+    assert.equal(getArtist(idFor("artist", `mbid:${albumTagOnlyLeftMbid}`))?.name, "Alpha");
+    assert.equal(getArtist(idFor("artist", `mbid:${albumTagOnlyRightMbid}`))?.name, "Beta");
+
+    const unrelatedSong = getSong(idFor("song", unrelatedPerformersTrack.identity_key));
+    assert.ok(unrelatedSong);
+    assert.deepEqual(unrelatedSong.artists, [
+      { id: idFor("artist", "name:artist:other one"), name: "Other One", musicBrainzId: "" },
+      { id: idFor("artist", "name:artist:other two"), name: "Other Two", musicBrainzId: "" },
+    ]);
+  } finally {
+    for (const album of [
+      adiAlbum,
+      screwAlbum,
+      tylerAlbum,
+      simonAlbum,
+      bjorkAlbum,
+      scannedCollabAlbum,
+      unnamedCreditsAlbum,
+      singleTrackCreditCollabAlbum,
+    ]) {
+      db.prepare("DELETE FROM library_media_files WHERE album_id = ?").run(album.id);
+      db.prepare("DELETE FROM library_album_tracks WHERE album_id = ?").run(album.id);
+      db.prepare("DELETE FROM library_album_credits WHERE album_id = ?").run(album.id);
+      db.prepare("DELETE FROM library_albums WHERE id = ?").run(album.id);
+    }
+    for (const track of [
+      taggedTrack,
+      creditsNoMbidTrack,
+      partialMbidTrack,
+      mbidsOnlyTrack,
+      screwSoloTrack,
+      tylerTrack,
+      reversedMbidsTrack,
+      knownAmpersandTrack,
+      ambiguousAmpersandTrack,
+      unicodeNameTrack,
+      bjorkSoloTrack,
+      simonSoloTrack,
+      blankArtistNameTrack,
+      unopenableMbidTrack,
+      conflictingMbidTrack,
+      conflictingPartialMbidTrack,
+      scannedCollabTrack,
+      scannedAlbumCreditOnlyTrack,
+      scannedPartialTrackMbidTrack,
+      scannedReversedTrackMbidTrack,
+      albumTagOnlyTrack,
+      unmatchedPartialTrackMbidTrack,
+      unrelatedPerformersTrack,
+    ]) {
+      db.prepare("DELETE FROM library_tracks WHERE id = ?").run(track.id);
+    }
+    for (const artist of [
+      adi,
+      screw,
+      sharedOnly,
+      tyler,
+      simonGarfunkel,
+      bjork,
+      scannedJoint,
+      unopenableShadow,
+      unopenableMbidArtist,
+    ]) {
+      db.prepare("DELETE FROM library_artists WHERE id = ?").run(artist.id);
+    }
+  }
 });

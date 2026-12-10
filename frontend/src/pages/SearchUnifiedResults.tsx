@@ -8,6 +8,7 @@ import SearchAlbumResults, {
   type SearchAlbum,
 } from "../components/SearchAlbumResults";
 import { SearchArtistCard } from "../components/SearchArtistResults";
+import SearchLabelResults from "../components/SearchLabelResults";
 import SearchSongList from "../components/SearchSongList";
 import SearchTopResult from "../components/SearchTopResult";
 import { usePlaylistArtwork } from "../hooks/usePlaylistArtwork.ts";
@@ -41,22 +42,27 @@ type SearchUnifiedResultsProps = ArtistFeedback & {
 
 const HERO_SONGS = 4;
 const RAIL_SHOW_ALL_AT = 7;
+const UNIFIED_LABELS_LIMIT = 5;
 
 export function hasUnifiedResults(sections: Sections, filter: UnifiedFilter) {
+  const albums = sections.albums.filter(isSearchAlbum);
+  const singles = sections.singles.filter(isSearchAlbum);
   if (filter === "all") {
     return Boolean(
       sections.top ||
       sections.songs.length ||
-      sections.albums.length ||
-      sections.singles.length ||
+      albums.length ||
+      singles.length ||
       sections.artists.length ||
-      sections.playlists.length,
+      sections.playlists.length ||
+      sections.labels.length,
     );
   }
+  if (filter === "labels") return false;
   const items = {
     tracks: sections.songs,
-    albums: sections.albums,
-    singles: sections.singles,
+    albums,
+    singles,
     artists: sections.artists,
     playlists: sections.playlists,
   }[filter];
@@ -102,6 +108,54 @@ function PlaylistCards({ playlists }: { playlists: SearchItem[] }) {
       />
     );
   });
+}
+
+function SearchHeroSection({
+  top,
+  songs,
+  heroSongs,
+  query,
+  filterPath,
+  albumProps,
+  songListProps,
+}: {
+  top: Sections["top"];
+  songs: SearchItem[];
+  heroSongs: SearchItem[];
+  query: string;
+  filterPath: (filter: UnifiedFilter) => string;
+  albumProps: {
+    canAddAlbum: boolean;
+    pendingAlbumIds: Record<string, boolean | undefined>;
+    onAlbumAction: (album: SearchAlbum) => void;
+  };
+  songListProps: {
+    query: string;
+    canDownload: boolean;
+    renderMenu: ComponentProps<typeof SearchSongList>["renderMenu"];
+  };
+}) {
+  if (!top && heroSongs.length === 0) return null;
+  return (
+    <div className={`search-hero${top && heroSongs.length ? "" : " search-hero--single"}`}>
+      {top ? (
+        <section className="search-hero__top" aria-labelledby="search-top-heading">
+          <SectionHeader id="search-top-heading" title="Top result" />
+          <SearchTopResult item={top} query={query} {...albumProps} />
+        </section>
+      ) : null}
+      {heroSongs.length ? (
+        <section aria-labelledby="search-songs-heading">
+          <SectionHeader
+            id="search-songs-heading"
+            title="Songs"
+            showAllTo={songs.length > HERO_SONGS ? filterPath("tracks") : undefined}
+          />
+          <SearchSongList songs={heroSongs} label="Songs" {...songListProps} />
+        </section>
+      ) : null}
+    </div>
+  );
 }
 
 export default function SearchUnifiedResults({
@@ -154,6 +208,7 @@ export default function SearchUnifiedResults({
       </div>
     );
   }
+  if (filter === "labels") return null;
 
   const { top } = sections;
   const notTop = (items: SearchItem[]) =>
@@ -174,26 +229,15 @@ export default function SearchUnifiedResults({
 
   return (
     <>
-      {top || heroSongs.length ? (
-        <div className={`search-hero${top && heroSongs.length ? "" : " search-hero--single"}`}>
-          {top ? (
-            <section className="search-hero__top" aria-labelledby="search-top-heading">
-              <SectionHeader id="search-top-heading" title="Top result" />
-              <SearchTopResult item={top} query={query} {...albumProps} />
-            </section>
-          ) : null}
-          {heroSongs.length ? (
-            <section aria-labelledby="search-songs-heading">
-              <SectionHeader
-                id="search-songs-heading"
-                title="Songs"
-                showAllTo={songs.length > HERO_SONGS ? filterPath("tracks") : undefined}
-              />
-              <SearchSongList songs={heroSongs} label="Songs" {...songListProps} />
-            </section>
-          ) : null}
-        </div>
-      ) : null}
+      <SearchHeroSection
+        top={top}
+        songs={songs}
+        heroSongs={heroSongs}
+        query={query}
+        filterPath={filterPath}
+        albumProps={albumProps}
+        songListProps={songListProps}
+      />
 
       {rails.map((rail) =>
         rail.items.length ? (
@@ -206,7 +250,7 @@ export default function SearchUnifiedResults({
               <div key={getSearchResultKey(album)} className="artist-discover-shelf-card">
                 <SearchAlbumCard
                   album={album}
-                  isPending={!!pendingAlbumIds[album.id]}
+                  isPending={Boolean(album.id && pendingAlbumIds[album.id])}
                   canAddAlbum={canAddAlbum}
                   onAlbumAction={onAlbumAction}
                 />
@@ -230,6 +274,19 @@ export default function SearchUnifiedResults({
         <DiscoverRail title="Playlists" viewAllTo={showAllTo(sections.playlists, "playlists")}>
           <PlaylistCards playlists={sections.playlists} />
         </DiscoverRail>
+      ) : null}
+
+      {sections.labels.length ? (
+        <section aria-labelledby="search-labels-heading">
+          <SectionHeader
+            id="search-labels-heading"
+            title="Labels"
+            showAllTo={
+              sections.labels.length > UNIFIED_LABELS_LIMIT ? filterPath("labels") : undefined
+            }
+          />
+          <SearchLabelResults labels={sections.labels.slice(0, UNIFIED_LABELS_LIMIT)} />
+        </section>
       ) : null}
     </>
   );

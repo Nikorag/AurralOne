@@ -53,20 +53,24 @@ function isCrossOrigin(src: string) {
   }
 }
 
+function evictOldestEntry<K, V>(cache: Map<K, V>, maxSize = 200) {
+  if (cache.size < maxSize) return;
+  const oldest = cache.keys().next();
+  if (!oldest.done) cache.delete(oldest.value);
+}
+
 function sameOriginCopy(src: string) {
-  if (!localCopyCache.has(src)) {
-    if (localCopyCache.size >= 200) localCopyCache.delete(localCopyCache.keys().next().value!);
-    localCopyCache.set(
-      src,
-      cacheImageLocally(src)
-        .then((url) => url || src)
-        .catch(() => {
-          localCopyCache.delete(src);
-          return src;
-        }),
-    );
-  }
-  return localCopyCache.get(src)!;
+  const cached = localCopyCache.get(src);
+  if (cached) return cached;
+  evictOldestEntry(localCopyCache);
+  const request = cacheImageLocally(src)
+    .then((url) => url || src)
+    .catch(() => {
+      localCopyCache.delete(src);
+      return src;
+    });
+  localCopyCache.set(src, request);
+  return request;
 }
 
 function readPixels(src: string) {
@@ -97,22 +101,21 @@ async function readImagePixels(src: string) {
 
 export function extractArtworkAccent(src: string | null | undefined) {
   if (!src) return Promise.resolve(null);
-  if (!accentCache.has(src)) {
-    if (accentCache.size >= 200) accentCache.delete(accentCache.keys().next().value!);
-    accentCache.set(
-      src,
-      readImagePixels(src)
-        .then((data) => (data ? pickVividColor(data) : null))
-        .catch(() => null),
-    );
-  }
-  return accentCache.get(src)!;
+  const cached = accentCache.get(src);
+  if (cached) return cached;
+  evictOldestEntry(accentCache);
+  const request = readImagePixels(src)
+    .then((data) => (data ? pickVividColor(data) : null))
+    .catch(() => null);
+  accentCache.set(src, request);
+  return request;
 }
 
 export async function extractArtworkWash(src: string | null | undefined) {
   if (!src) return null;
-  if (washCache.has(src)) return washCache.get(src)!;
-  if (washCache.size >= 200) washCache.delete(washCache.keys().next().value!);
+  const cached = washCache.get(src);
+  if (cached) return cached;
+  evictOldestEntry(washCache);
   const request = readImagePixels(src)
     .then((data) => (data ? pickArtworkWash(data) : null))
     .catch(() => null);
@@ -138,7 +141,7 @@ export function useArtworkWash(src: string | null | undefined) {
   return wash;
 }
 
-function tintCard(card: HTMLElement) {
+export function tintCardElement(card: HTMLElement) {
   if (!getThemeDocument().matchArtwork) {
     card.style.removeProperty("--card-tint-surface");
     card.style.removeProperty("--card-tint-text");
@@ -161,7 +164,7 @@ function tintCard(card: HTMLElement) {
 
 export const artworkHoverTint = {
   onPointerEnter: (event: PointerEvent<HTMLElement>) => {
-    if (event.pointerType !== "touch") tintCard(event.currentTarget);
+    if (event.pointerType !== "touch") tintCardElement(event.currentTarget);
   },
-  onFocus: (event: FocusEvent<HTMLElement>) => tintCard(event.currentTarget),
+  onFocus: (event: FocusEvent<HTMLElement>) => tintCardElement(event.currentTarget),
 };

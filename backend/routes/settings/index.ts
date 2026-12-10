@@ -23,7 +23,10 @@ export default new Hono<AppEnv>()
   })
   .post("/", requireAuth, requireAdmin, validate("json", appSettingsPatch), async (c) => {
     try {
-      const result = await saveAppSettings(c.req.valid("json"));
+      const result = await saveAppSettings(c.req.valid("json"), {
+        deferTransportChange: c.var.viaConnect === true,
+        actingUserId: c.var.user.id,
+      });
       if ("error" in result) return c.json({ error: result.error }, 400);
       return c.json(result.settings, 200);
     } catch (error) {

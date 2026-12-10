@@ -48,13 +48,18 @@ export function initializeLibraryGenreIndex(db: Database.Database) {
       .prepare<[], { count: number }>(
         "SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'trigger' AND name GLOB 'library_genres_*'",
       )
-      .get()!.count === 9 &&
+      .get()?.count === 9 &&
     db
       .prepare<[], { value: string }>(
         "SELECT value FROM settings WHERE key = 'libraryGenreIndexVersion'",
       )
       .get()?.value === GENRE_INDEX_VERSION;
-  if (current()) return;
+  if (current()) {
+    db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_library_genres_kind_key_entity ON library_entity_genres (entity_kind, genre_key, entity_id)",
+    );
+    return;
+  }
   db.transaction(() => {
     if (current()) return;
     for (const { name } of db
@@ -73,6 +78,7 @@ export function initializeLibraryGenreIndex(db: Database.Database) {
         PRIMARY KEY (entity_kind, entity_id, name)
       ) WITHOUT ROWID;
       CREATE INDEX idx_library_genres_key ON library_entity_genres (genre_key, name);
+      CREATE INDEX idx_library_genres_kind_key_entity ON library_entity_genres (entity_kind, genre_key, entity_id);
       DELETE FROM settings WHERE key LIKE 'libraryGenreStats:%';
     `);
     for (const kind of entities) {

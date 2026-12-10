@@ -49,11 +49,15 @@ export const createSession = (
   userId: number,
   ipAddress: string | null = null,
   userAgent: string | null = null,
-  { reauthenticated = true } = {},
+  {
+    reauthenticated = true,
+    reauthenticatedAt,
+  }: { reauthenticated?: boolean; reauthenticatedAt?: number } = {},
 ) => {
   const now = Date.now();
   const expiresAt = now + getSessionExpiryMs();
   const token = crypto.randomBytes(32).toString("hex");
+  const reauthTimestamp = reauthenticatedAt ?? (reauthenticated ? now : 0);
   insertSessionStmt.run(
     Number(userId),
     token,
@@ -61,7 +65,7 @@ export const createSession = (
     expiresAt,
     ipAddress ? String(ipAddress).slice(0, 255) : null,
     userAgent ? String(userAgent).slice(0, 1024) : null,
-    reauthenticated ? now : 0,
+    reauthTimestamp,
   );
   return {
     token,

@@ -16,10 +16,38 @@ import {
   seedPerfListening,
   seedPerfNeighbor,
   seedPerfPlaylistJobs,
+  uuid,
 } from "./seed.ts";
 import type { PerfContext, Scenario } from "./scenarios.ts";
+import { DISCOVER_ARTIST } from "./scenarios.ts";
 
 const SUBSONIC_AUTH = { u: "test", p: "password", v: "1.16.1", c: "perf", f: "json" };
+// Pin the perf clock off December so Wrapped season does not shift app shell bytes across calendar boundaries.
+const PERF_CLOCK_START_MS = Date.UTC(2026, 6, 1);
+
+function pinPerfClock() {
+  const RealDate = globalThis.Date;
+  const startedAt = RealDate.now();
+  const now = () => PERF_CLOCK_START_MS + (RealDate.now() - startedAt);
+  globalThis.Date = new Proxy(RealDate, {
+    construct(target, args, newTarget) {
+      const value: unknown = Reflect.construct(target, args.length ? args : [now()], newTarget);
+      if (value instanceof RealDate) return value;
+      throw new TypeError("Expected Date instance");
+    },
+    apply() {
+      return new RealDate(now()).toString();
+    },
+    get(target, prop, receiver) {
+      if (prop === "now") return now;
+      const value: unknown = Reflect.get(target, prop, receiver);
+      return value;
+    },
+  });
+  return () => {
+    globalThis.Date = RealDate;
+  };
+}
 
 const LARGE_TABLES = new Set([
   "library_artists",
@@ -89,6 +117,14 @@ export type ScenarioResult = {
 
 async function startFakeMetadata() {
   let calls = 0;
+  const discography = Array.from({ length: 65 }, (_, index) => ({
+    id: `80000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+    title: index === 0 ? "Perf Studio Album" : `Perf Live Album ${index}`,
+    type: "Album",
+    secondaryTypes: index === 0 ? [] : ["Live"],
+    releaseStatuses: ["Official"],
+    firstReleaseDate: "2000-01-01",
+  }));
   const server = await createMockHttpServer((request, response) => {
     calls += 1;
     const pathname = new URL(request.url ?? "/", "http://metadata").pathname;
@@ -109,7 +145,7 @@ async function startFakeMetadata() {
                       id,
                       name: "Perf Metadata Artist",
                       genres: ["Rock"],
-                      albums: [],
+                      albums: id === DISCOVER_ARTIST ? discography : [],
                       appearsOn: [],
                       topTracks: [],
                       similar: [
@@ -183,137 +219,190 @@ function takeCalls(metadata: { take(): number }, listenbrainz: { take(): Record<
 export type PerfApp = Awaited<ReturnType<typeof startPerfApp>>;
 
 export async function startPerfApp({ artists }: { artists: number }) {
-  const paths = await createIsolatedStateDir("perf");
-  applyIsolatedBackendEnv(paths);
-  process.env.AURRAL_LIVE_DOWNLOAD_READS = "1";
-  const { db } = await import("../../backend/config/db-sqlite.ts");
-  await import("../../backend/services/jobs/queues.ts");
-  const { listQueues } = await import("../../backend/services/jobs/queue.ts");
-  for (const queue of listQueues()) queue.start = () => Promise.resolve();
-  const { dbOps, userOps } = await import("../../backend/db/helpers/index.ts");
-  const { hashPassword } = await import("../../backend/services/passwordHash.ts");
-  const { createSession } = await import("../../backend/config/session-helpers.ts");
-  const { rebuildLibrarySearchIndex } =
-    await import("../../backend/services/librarySearchIndex.ts");
-  const { rebuildStoredLibraryGenreStats } =
-    await import("../../backend/config/library-search-index.ts");
+  const restoreClock = pinPerfClock();
+  try {
+    const paths = await createIsolatedStateDir("perf");
+    applyIsolatedBackendEnv(paths);
+    const { db } = await import("../../backend/config/db-sqlite.ts");
+    await import("../../backend/services/jobs/queues.ts");
+    const { listQueues } = await import("../../backend/services/jobs/queue.ts");
+    for (const queue of listQueues()) queue.start = () => Promise.resolve();
+    const { dbOps, userOps } = await import("../../backend/db/helpers/index.ts");
+    const { hashPassword } = await import("../../backend/services/passwordHash.ts");
+    const { createSession } = await import("../../backend/config/session-helpers.ts");
+    const { rebuildLibrarySearchIndex } =
+      await import("../../backend/services/librarySearchIndex.ts");
+    const { rebuildStoredLibraryGenreStats } =
+      await import("../../backend/config/library-search-index.ts");
 
-  const seedStarted = performance.now();
-  const metadata = await startFakeMetadata();
-  const listenbrainz = fakeListenbrainz();
-  dbOps.updateSettings({
-    onboardingComplete: true,
-    integrations: {
-      general: { authUser: "test", authPassword: "password" },
-      metadata: { baseUrl: metadata.url },
-    },
-    security: { localNetworkBypass: { enabled: false } },
-  });
-  const user = userOps.createUser(
-    "test",
-    hashPassword("password"),
-    "admin",
-    null,
-    true,
-    false,
-    "password",
-  );
-  if (!user) throw new Error("Couldn't create the perf user");
-  const { token } = createSession(user.id);
-  const library = seedPerfLibrary(db, { artists, musicRoot: join(paths.baseDir, "music") });
-  seedPerfListening(db, user.id, library);
-  const neighbor = userOps.createUser("mia", hashPassword("password"));
-  if (!neighbor) throw new Error("Couldn't create the perf neighbor");
-  seedPerfNeighbor(db, neighbor.id, library);
-  rebuildLibrarySearchIndex();
-  rebuildStoredLibraryGenreStats(db);
-  const { playlists: playlistTracks, editSongs } = seedPerfPlaylistJobs(db, library);
-  const { flowPlaylistConfig } =
-    await import("../../backend/services/playlists/flowPlaylistConfig.ts");
-  let playlistId = "";
-  for (const [index, tracks] of playlistTracks.entries()) {
-    for (const { path } of tracks) {
+    const seedStarted = performance.now();
+    const metadata = await startFakeMetadata();
+    const listenbrainz = fakeListenbrainz();
+    dbOps.updateSettings({
+      onboardingComplete: true,
+      integrations: {
+        general: { authUser: "test", authPassword: "password" },
+        metadata: { baseUrl: metadata.url },
+      },
+      security: { localNetworkBypass: { enabled: false } },
+    });
+    const user = userOps.createUser(
+      "test",
+      hashPassword("password"),
+      "admin",
+      null,
+      true,
+      false,
+      "password",
+    );
+    if (!user) throw new Error("Couldn't create the perf user");
+    const { token } = createSession(user.id);
+    const library = seedPerfLibrary(db, { artists, musicRoot: join(paths.baseDir, "music") });
+    seedPerfListening(db, user.id, library);
+    const neighbor = userOps.createUser("mia", hashPassword("password"));
+    if (!neighbor) throw new Error("Couldn't create the perf neighbor");
+    seedPerfNeighbor(db, neighbor.id, library);
+    rebuildLibrarySearchIndex();
+    rebuildStoredLibraryGenreStats(db);
+    const { playlists: playlistTracks, editSongs } = seedPerfPlaylistJobs(db, library);
+    const { flowPlaylistConfig } =
+      await import("../../backend/services/playlists/flowPlaylistConfig.ts");
+    let playlistId = "";
+    for (const [index, tracks] of playlistTracks.entries()) {
+      for (const { path } of tracks) {
+        await mkdir(dirname(path), { recursive: true });
+        await writeFile(path, "perf");
+      }
+      const playlist = flowPlaylistConfig.createStaticPlaylist({
+        name: `Perf Playlist ${index}`,
+        ownerUserId: user.id,
+        tracks: tracks.map(({ path: _path, ...track }) => track),
+      });
+      playlistId = `shared:${playlist.id}`;
+    }
+    for (const { path } of editSongs.flat()) {
       await mkdir(dirname(path), { recursive: true });
       await writeFile(path, "perf");
     }
-    const playlist = flowPlaylistConfig.createStaticPlaylist({
-      name: `Perf Playlist ${index}`,
+    const editPlaylist = flowPlaylistConfig.createStaticPlaylist({
+      name: "Perf Edited Playlist",
       ownerUserId: user.id,
-      tracks: tracks.map(({ path: _path, ...track }) => track),
+      tracks: [],
     });
-    playlistId = `shared:${playlist.id}`;
-  }
-  for (const { path } of editSongs.flat()) {
-    await mkdir(dirname(path), { recursive: true });
-    await writeFile(path, "perf");
-  }
-  const editPlaylist = flowPlaylistConfig.createStaticPlaylist({
-    name: "Perf Edited Playlist",
-    ownerUserId: user.id,
-    tracks: [],
-  });
-  db.pragma("wal_checkpoint(TRUNCATE)");
-  const seedMs = performance.now() - seedStarted;
+    const missingTrackJobId = "perf-missing-track";
+    db.prepare(
+      `INSERT INTO download_jobs (id, artist_name, track_name, owner_id, owner_type, status, created_at)
+        VALUES (?, 'Perf Artist', 'Perf Track 001', 'library', 'library', 'failed', ?)`,
+    ).run(missingTrackJobId, Date.UTC(2026, 0, 1));
+    db.pragma("wal_checkpoint(TRUNCATE)");
+    const seedMs = performance.now() - seedStarted;
 
-  const { app } = await import("../../backend/app.ts");
-  const { listen } = await import("../helpers/honoApp.ts");
-  const server: Server = await listen(app);
-  const baseUrl = `http://127.0.0.1:${listeningAddress(server).port}`;
-  const statements = recordStatements(db);
-  const context: PerfContext = {
-    artistId: Math.floor(artists / 2) + 1,
-    albumId: library.albumIds[Math.floor(library.albumIds.length / 2)]!,
-    trackId: library.trackRows
-      .slice(Math.floor(library.trackRows.length / 2))
-      .find((track) => track.path)!.id,
-    lastAlbumPage: Math.floor(library.albums / 100),
-    playlistId,
-    editPlaylist: {
-      id: `shared:${editPlaylist.id}`,
-      songIds: editSongs.map((songs) => songs.map((song) => song.id)),
-    },
-  };
-
-  async function request(path: string) {
-    const url = new URL(path, baseUrl);
-    const headers: Record<string, string> = { "accept-encoding": "gzip" };
-    if (url.pathname.startsWith("/rest/")) {
-      for (const [key, value] of Object.entries(SUBSONIC_AUTH)) url.searchParams.set(key, value);
-    } else {
-      headers.authorization = `Bearer ${token}`;
-    }
-    const response = await fetch(url, { headers });
-    const body = await response.text();
-    if (!response.ok || body.includes('"status":"failed"')) {
-      throw new Error(`${path} returned ${response.status}: ${body.slice(0, 300)}`);
-    }
-    return Buffer.byteLength(body);
-  }
-
-  async function run(scenario: Scenario): Promise<ScenarioResult> {
-    statements.take();
-    takeCalls(metadata, listenbrainz);
-    const started = performance.now();
-    const sizes = await Promise.all(scenario.requests(context).map(request));
-    const ms = performance.now() - started;
-    const { count, executed } = statements.take();
-    return {
-      queries: count,
-      bytes: sizes.reduce((total, size) => total + size, 0),
-      scans: scannedTables(db, executed),
-      calls: takeCalls(metadata, listenbrainz),
-      ms,
+    const { app } = await import("../../backend/app.ts");
+    const { listen } = await import("../helpers/honoApp.ts");
+    const server: Server = await listen(app);
+    const baseUrl = `http://127.0.0.1:${listeningAddress(server).port}`;
+    const statements = recordStatements(db);
+    const context: PerfContext = {
+      artistId: Math.floor(artists / 2) + 1,
+      albumId: library.albumIds[Math.floor(library.albumIds.length / 2)]!,
+      trackId: library.trackRows
+        .slice(Math.floor(library.trackRows.length / 2))
+        .find((track) => track.path)!.id,
+      lastAlbumPage: Math.floor(library.albums / 100),
+      playlistId,
+      missingTrackJobId,
+      editPlaylist: {
+        id: `shared:${editPlaylist.id}`,
+        songIds: editSongs.map((songs) => songs.map((song) => song.id)),
+      },
     };
-  }
 
-  return {
-    seed: { artists, albums: library.albums, tracks: library.tracks, seedMs },
-    run,
-    async close() {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      await metadata.close();
-      listenbrainz.restore();
-      await cleanupIsolatedState(paths);
-    },
-  };
+    async function request(path: string, scenario: Scenario) {
+      const url = new URL(path, baseUrl);
+      const headers: Record<string, string> = { "accept-encoding": "gzip" };
+      if (url.pathname.startsWith("/rest/")) {
+        for (const [key, value] of Object.entries(SUBSONIC_AUTH)) url.searchParams.set(key, value);
+      } else {
+        headers.authorization = `Bearer ${token}`;
+      }
+      const response = await fetch(url, { headers, method: scenario.method });
+      const body = await response.text();
+      if (
+        (!response.ok && response.status !== scenario.expectedStatus) ||
+        (url.pathname.startsWith("/rest/") && body.includes('"status":"failed"'))
+      ) {
+        throw new Error(`${path} returned ${response.status}: ${body.slice(0, 300)}`);
+      }
+      return Buffer.byteLength(body);
+    }
+
+    const insertActiveJob = db.prepare(
+      `INSERT INTO download_jobs
+        (id, artist_name, track_name, album_name, album_mbid, artist_mbid, track_mbid, request_group_id, owner_id, owner_type, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'library', 'library', ?, ?)`,
+    );
+    const seedActiveJobs = db.transaction((count: number) => {
+      for (let index = 0; index < count; index += 1) {
+        const album = Math.floor(index / 10);
+        insertActiveJob.run(
+          `perf-active-${index}`,
+          `Active Artist ${Math.floor(album / 2)}`,
+          `Active Song ${index}`,
+          `Active Album ${album}`,
+          uuid(7, album),
+          uuid(8, Math.floor(album / 2)),
+          uuid(6, index),
+          `perf-group-${album}`,
+          index % 50 === 0 ? "downloading" : "pending",
+          Date.UTC(2026, 0, 2) + index,
+        );
+      }
+    });
+
+    async function run(scenario: Scenario): Promise<ScenarioResult> {
+      if (scenario.activeJobs) seedActiveJobs(scenario.activeJobs);
+      try {
+        return await measure(scenario);
+      } finally {
+        if (scenario.activeJobs)
+          db.prepare("DELETE FROM download_jobs WHERE id LIKE 'perf-active-%'").run();
+      }
+    }
+
+    async function measure(scenario: Scenario): Promise<ScenarioResult> {
+      statements.take();
+      takeCalls(metadata, listenbrainz);
+      const started = performance.now();
+      const sizes = await Promise.all(
+        scenario.requests(context).map((path) => request(path, scenario)),
+      );
+      const ms = performance.now() - started;
+      const { count, executed } = statements.take();
+      return {
+        queries: count,
+        bytes: sizes.reduce((total, size) => total + size, 0),
+        scans: scannedTables(db, executed),
+        calls: takeCalls(metadata, listenbrainz),
+        ms,
+      };
+    }
+
+    return {
+      seed: { artists, albums: library.albums, tracks: library.tracks, seedMs },
+      run,
+      async close() {
+        try {
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+          await metadata.close();
+          listenbrainz.restore();
+          await cleanupIsolatedState(paths);
+        } finally {
+          restoreClock();
+        }
+      },
+    };
+  } catch (error) {
+    restoreClock();
+    throw error;
+  }
 }
