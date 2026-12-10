@@ -74,7 +74,7 @@ jobs:
           echo "::error title=Upstream sync has conflicts::${FILES//$'\n'/, }"
           echo "Resolve it locally: git fetch upstream, git switch -c sync/upstream origin/main, git merge upstream/main"
 
-          gh label create upstream-sync --description "Upstream sync needs manual merge" --color D93F0B 2>/dev/null || true
+          TITLE="Upstream sync has conflicts"
           BODY="The nightly merge of \`${UPSTREAM}\` into \`main\` hit conflicts in:
 
           $(echo "${FILES}" | sed 's/^/- `/; s/$/`/')
@@ -88,10 +88,10 @@ jobs:
           \`\`\`
 
           Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          EXISTING=$(gh issue list --label upstream-sync --state open --json number --jq '.[0].number')
+          EXISTING=$(gh issue list --state open --search "\"${TITLE}\" in:title" --json number,title --jq "map(select(.title == \"${TITLE}\"))[0].number // empty")
           if [ -n "${EXISTING}" ]; then
             gh issue comment "${EXISTING}" --body "Still conflicting. ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           else
-            gh issue create --label upstream-sync --title "Upstream sync has conflicts" --body "${BODY}"
+            gh issue create --title "${TITLE}" --body "${BODY}"
           fi
           exit 1
