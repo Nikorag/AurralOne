@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  issues: write
 
 concurrency:
   group: upstream-sync
@@ -68,7 +69,29 @@ jobs:
         if: steps.merge.outputs.state == 'conflict'
         env:
           FILES: ${{ steps.merge.outputs.files }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           echo "::error title=Upstream sync has conflicts::${FILES//$'\n'/, }"
           echo "Resolve it locally: git fetch upstream, git switch -c sync/upstream origin/main, git merge upstream/main"
+
+          gh label create upstream-sync --description "Upstream sync needs manual merge" --color D93F0B 2>/dev/null || true
+          BODY="The nightly merge of \`${UPSTREAM}\` into \`main\` hit conflicts in:
+
+          $(echo "${FILES}" | sed 's/^/- `/; s/$/`/')
+
+          Resolve locally:
+
+          \`\`\`
+          git fetch upstream
+          git switch -c sync/upstream origin/main
+          git merge upstream/main
+          \`\`\`
+
+          Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          EXISTING=$(gh issue list --label upstream-sync --state open --json number --jq '.[0].number')
+          if [ -n "${EXISTING}" ]; then
+            gh issue comment "${EXISTING}" --body "Still conflicting. ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          else
+            gh issue create --label upstream-sync --title "Upstream sync has conflicts" --body "${BODY}"
+          fi
           exit 1
