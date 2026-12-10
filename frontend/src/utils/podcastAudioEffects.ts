@@ -6,6 +6,9 @@ const CHECK_EVERY_MS = 50;
 const FAST_FACTOR = 2.5;
 const MAX_RATE = 4;
 
+const BOOSTED = { highpass: 80, presence: 4, threshold: -30, knee: 24, ratio: 4, makeup: 1.6 };
+const NEUTRAL = { highpass: 10, presence: 0, threshold: 0, knee: 30, ratio: 1, makeup: 1 };
+
 export const canProcessSource = (src: string) => {
   if (typeof AudioContext === "undefined") return false;
   try {
@@ -75,15 +78,15 @@ export function createAudioEffects(audio: HTMLAudioElement, baseRate: () => numb
       }
       const { context, highpass, presence, compressor, makeup } = graph;
       void context.resume();
-      const boost = effects.voiceBoost;
-      highpass.frequency.value = boost ? 80 : 10;
-      presence.gain.value = boost ? 4 : 0;
-      compressor.threshold.value = boost ? -30 : 0;
-      compressor.knee.value = boost ? 24 : 30;
-      compressor.ratio.value = boost ? 4 : 1;
+      const tuning = effects.voiceBoost ? BOOSTED : NEUTRAL;
+      highpass.frequency.value = tuning.highpass;
+      presence.gain.value = tuning.presence;
+      compressor.threshold.value = tuning.threshold;
+      compressor.knee.value = tuning.knee;
+      compressor.ratio.value = tuning.ratio;
       compressor.attack.value = 0.01;
       compressor.release.value = 0.25;
-      makeup.gain.value = boost ? 1.6 : 1;
+      makeup.gain.value = tuning.makeup;
       if (effects.trimSilence) startTrimming(graph);
       else stopTrimming();
     },

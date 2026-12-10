@@ -79,6 +79,39 @@ export const followSettings = (row: PodcastFollowsRow): FollowSettings => ({
   notify: row.notify === 1,
 });
 
+const wantedKeep = (settings: FollowSettings, episodes: { id: number }[], played: Set<number>) => {
+  const keep = new Set<number>();
+  if (!settings.autoDownload) return keep;
+  for (const episode of episodes.slice(0, settings.keepLatest)) {
+    if (!(settings.removePlayed && played.has(episode.id))) keep.add(episode.id);
+  }
+  return keep;
+};
+
+const syncEntitlements = (
+  userId: number,
+  podcastId: number,
+  settings: FollowSettings,
+  keep: Set<number>,
+  played: Set<number>,
+  now: number,
+) => {
+  const current = new Map<number, string>();
+  for (const row of statements.entitled.all(userId, podcastId)) {
+    current.set(row.episode_id, row.reason);
+  }
+  const entitled = new Set(keep);
+  for (const [episodeId, reason] of current) {
+    const manualStays = reason === "manual" && !(settings.removePlayed && played.has(episodeId));
+    if (keep.has(episodeId) || manualStays) entitled.add(episodeId);
+    else statements.release.run(userId, episodeId);
+  }
+  for (const episodeId of keep) {
+    if (!current.has(episodeId)) statements.entitle.run(userId, episodeId, now);
+  }
+  return entitled;
+};
+
 export const reconcileFollow = db.transaction(
   (userId: number, podcastId: number, now: number = Date.now()) => {
     const follow = statements.get.get(userId, podcastId);
@@ -88,26 +121,8 @@ export const reconcileFollow = db.transaction(
     const episodes = statements.wanted.all(userId, podcastId);
     const played = new Set(episodes.filter((episode) => episode.played === 1).map((e) => e.id));
 
-    const keep = new Set<number>();
-    if (settings.autoDownload) {
-      for (const episode of episodes.slice(0, settings.keepLatest)) {
-        if (!(settings.removePlayed && played.has(episode.id))) keep.add(episode.id);
-      }
-    }
-
-    const current = new Map<number, string>();
-    for (const row of statements.entitled.all(userId, podcastId)) {
-      current.set(row.episode_id, row.reason);
-    }
-    const entitled = new Set(keep);
-    for (const [episodeId, reason] of current) {
-      const manualStays = reason === "manual" && !(settings.removePlayed && played.has(episodeId));
-      if (keep.has(episodeId) || manualStays) entitled.add(episodeId);
-      else statements.release.run(userId, episodeId);
-    }
-    for (const episodeId of keep) {
-      if (!current.has(episodeId)) statements.entitle.run(userId, episodeId, now);
-    }
+    const keep = wantedKeep(settings, episodes, played);
+    const entitled = syncEntitlements(userId, podcastId, settings, keep, played, now);
 
     for (const episodeId of entitled) {
       statements.needMedia.run(episodeId, now);

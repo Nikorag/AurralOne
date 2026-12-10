@@ -20,6 +20,11 @@ const LABELS: Record<PodcastDownload["state"], string> = {
   failed: "Failed",
 };
 
+const STATE_TONES: Partial<Record<PodcastDownload["state"], string>> = {
+  failed: "danger",
+  awaiting_storage: "warning",
+};
+
 export function PodcastDownloads() {
   const queryClient = useQueryClient();
   const { data } = usePodcastDownloads();
@@ -72,16 +77,7 @@ export function PodcastDownloads() {
                 </>
               ) : null}
             </div>
-            <span
-              className="podcast-chip"
-              data-tone={
-                item.state === "failed"
-                  ? "danger"
-                  : item.state === "awaiting_storage"
-                    ? "warning"
-                    : "muted"
-              }
-            >
+            <span className="podcast-chip" data-tone={STATE_TONES[item.state] ?? "muted"}>
               {item.state === "failed" || item.state === "awaiting_storage" ? (
                 <AlertCircle aria-hidden="true" />
               ) : null}

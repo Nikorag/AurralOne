@@ -228,7 +228,7 @@ const torrent = (overrides: Partial<Torrent> = {}): Torrent => ({
 });
 
 const search = () =>
-  transmissionSource.albums!.search(ALBUM, {
+  transmissionSource.albums.search(ALBUM, {
     upgrade: null,
     track: null,
     denied: new Set(),
@@ -274,8 +274,8 @@ for (const modern of [false, true]) {
     assert.ok(file && magnet);
     const input = { album: ALBUM, directory: folder, signal: new AbortController().signal };
 
-    const first = await transmissionSource.albums!.download({ result: file, ...input });
-    const second = await transmissionSource.albums!.download({ result: magnet, ...input });
+    const first = await transmissionSource.albums.download({ result: file, ...input });
+    const second = await transmissionSource.albums.download({ result: magnet, ...input });
     fake.torrents = [torrent({ name: MAGNET })];
 
     const [fileAdd, magnetAdd] = fake.calls.filter((call) => call.method === "torrent-add");
@@ -291,14 +291,14 @@ for (const modern of [false, true]) {
     assert.deepEqual(magnetAdd.args.labels, ["aurral", second?.pending]);
     assert.notEqual(first?.pending, second?.pending);
     await assert.rejects(
-      transmissionSource.albums!.download({ result: magnet, ...input }),
+      transmissionSource.albums.download({ result: magnet, ...input }),
       (error) => error instanceof DownloadSourceError && /didn't add/.test(error.message),
     );
   });
 
   test(`over ${protocol}, the files are unknown until Transmission has them, then only the ones Aurral keeps download`, async () => {
     fake.modern = modern;
-    const { files } = transmissionSource.albums!;
+    const { files } = transmissionSource.albums;
     assert.ok(files);
     const waiting = torrent({ files: [], wanted: [] });
     fake.torrents = [torrent({ hashString: "other", labels: [] }), waiting];
@@ -377,8 +377,8 @@ test("discard removes the torrent and its data, finished or not", async () => {
     torrent({ hashString: "done", labels: ["b"], percentDone: 1 }),
   ];
 
-  await transmissionSource.discard!("a");
-  await transmissionSource.discard!("b");
+  await transmissionSource.discard("a");
+  await transmissionSource.discard("b");
 
   const removals = fake.calls.filter((call) => call.method === "torrent-remove");
   assert.deepEqual(

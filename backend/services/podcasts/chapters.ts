@@ -76,10 +76,19 @@ const statements = {
   ),
 };
 
+const storedChapters = v.array(
+  v.object({
+    startSeconds: v.number(),
+    title: v.string(),
+    imageUrl: v.nullable(v.string()),
+    url: v.nullable(v.string()),
+  }),
+);
+
 const readStored = (value: string): Chapter[] => {
   try {
-    const stored: unknown = JSON.parse(value);
-    return Array.isArray(stored) ? (stored as Chapter[]) : [];
+    const stored = v.safeParse(storedChapters, JSON.parse(value));
+    return stored.success ? stored.output : [];
   } catch {
     return [];
   }

@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useCallback, useId, useState, useSyncExternalStore } from "react";
 import { Moon, Pause, Play, RotateCcw, SkipBack, SkipForward, Stop, X } from "../icons";
 import { ModalBackdrop } from "../ModalBackdrop";
 import RouteLink from "../RouteLink";
@@ -30,15 +30,31 @@ const rateLabel = (rate: number) => `${rate}×`;
 
 const SLEEP_OPTIONS: SleepOption[] = ["off", ...SLEEP_MINUTES, "episode"];
 
+const currentSecond = () => Math.floor(Date.now() / 1000);
+
 function useNow(active: boolean) {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!active) return undefined;
-    setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [active]);
-  return now;
+  const subscribe = useCallback(
+    (onTick: () => void) => {
+      if (!active) return () => {};
+      const timer = window.setInterval(onTick, 1000);
+      return () => window.clearInterval(timer);
+    },
+    [active],
+  );
+  return useSyncExternalStore(subscribe, currentSecond) * 1000;
+}
+
+function SleepSelect() {
+  const player = usePodcastPlayer();
+  const now = useNow(player.sleep.mode === "time");
+  return (
+    <Select
+      aria-label="Sleep timer"
+      value={sleepOptionOf(player.sleep, now)}
+      options={SLEEP_OPTIONS.map((value) => ({ value, label: sleepLabel(value) }))}
+      onChange={player.setSleep}
+    />
+  );
 }
 
 function SleepChip({ onClick }: { onClick: () => void }) {
@@ -226,13 +242,7 @@ export function PodcastNowPlaying({ onClose }: { onClose: () => void }) {
             />
           </label>
           <label>
-            Sleep timer{" "}
-            <Select
-              aria-label="Sleep timer"
-              value={sleepOptionOf(player.sleep, Date.now())}
-              options={SLEEP_OPTIONS.map((value) => ({ value, label: sleepLabel(value) }))}
-              onChange={player.setSleep}
-            />
+            Sleep timer <SleepSelect />
           </label>
           <label>
             Back{" "}

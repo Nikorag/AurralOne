@@ -1,3 +1,4 @@
+import * as v from "valibot";
 import { db } from "../../config/db-sqlite.ts";
 import { decryptWithKey, encryptWithKey } from "../../config/encryption.ts";
 import { getSettingsEncryptionKey } from "../../db/helpers/settings.ts";
@@ -33,8 +34,11 @@ const number = (value: unknown, fallback: number, min: number, max: number) => {
 export function getPodcastSettings(): PodcastSettings {
   let stored: Record<string, unknown> = {};
   try {
-    const parsed: unknown = JSON.parse(read.get(KEY)?.value ?? "{}");
-    if (parsed && typeof parsed === "object") stored = parsed as Record<string, unknown>;
+    const parsed = v.safeParse(
+      v.record(v.string(), v.unknown()),
+      JSON.parse(read.get(KEY)?.value ?? "{}"),
+    );
+    if (parsed.success) stored = parsed.output;
   } catch {}
   const secret = typeof stored.podcastIndexSecret === "string" ? stored.podcastIndexSecret : "";
   return {

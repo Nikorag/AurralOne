@@ -124,11 +124,16 @@ export const directoryCardPodcast = (podcast: DirectoryPodcast): CardPodcast => 
   imageUrl: podcast.imageUrl,
 });
 
+const CHIP_TONES: Partial<Record<PodcastEpisode["download"]["state"], string>> = {
+  failed: "danger",
+  awaiting_storage: "warning",
+};
+
 function StateChip({ episode }: { episode: PodcastEpisode }) {
   const { state, bytes, progress } = episode.download;
   const label = DOWNLOAD_LABELS[state];
   if (!label) return null;
-  const tone = state === "failed" ? "danger" : state === "awaiting_storage" ? "warning" : "muted";
+  const tone = CHIP_TONES[state] ?? "muted";
   return (
     <span className="podcast-chip" data-tone={tone}>
       {state === "failed" || state === "awaiting_storage" ? (
@@ -144,25 +149,19 @@ function StateChip({ episode }: { episode: PodcastEpisode }) {
   );
 }
 
-export function EpisodeRow({
-  episode,
-  showPodcast = false,
-  canDownload = true,
-  removable = false,
-}: {
-  episode: PodcastEpisode;
-  showPodcast?: boolean;
-  canDownload?: boolean;
-  removable?: boolean;
-}) {
+function useEpisodeMenuItems(
+  episode: PodcastEpisode,
+  {
+    played,
+    started,
+    canDownload,
+    removable,
+  }: Record<"played" | "started" | "canDownload" | "removable", boolean>,
+) {
   const player = usePodcastPlayer();
   const action = useEpisodeAction();
   const { showError, showSuccess } = useToast();
-  const current = player.isCurrent(episode.id);
-  const playing = current && player.isPlaying;
-  const { fraction, started, played, remaining } = episodeProgress(episode);
-  const state = episode.download.state;
-  const onServer = state !== "feed";
+  const onServer = episode.download.state !== "feed";
 
   const items: LibraryMenuItem[] = [
     {
@@ -243,15 +242,54 @@ export function EpisodeRow({
         ]
       : []),
   ];
+  return items;
+}
+
+const episodeStatus = (
+  episode: PodcastEpisode,
+  { played, started, remaining }: { played: boolean; started: boolean; remaining: number },
+) => {
+  if (played) return "Played";
+  if (started) return `${formatLength(remaining)} left`;
+  return formatLength(episode.durationSeconds);
+};
+
+function EpisodePlayButton({ episode }: { episode: PodcastEpisode }) {
+  const player = usePodcastPlayer();
+  const playing = player.isCurrent(episode.id) && player.isPlaying;
+  return (
+    <button
+      type="button"
+      className="podcast-play"
+      aria-label={`${playing ? "Pause" : "Play"} ${episode.title}`}
+      onClick={() => (playing ? player.pause() : player.play(episode))}
+    >
+      {playing ? <Pause aria-hidden="true" /> : <Play aria-hidden="true" />}
+    </button>
+  );
+}
+
+export function EpisodeRow({
+  episode,
+  showPodcast = false,
+  canDownload = true,
+  removable = false,
+}: {
+  episode: PodcastEpisode;
+  showPodcast?: boolean;
+  canDownload?: boolean;
+  removable?: boolean;
+}) {
+  const player = usePodcastPlayer();
+  const current = player.isCurrent(episode.id);
+  const progress = episodeProgress(episode);
+  const { fraction, started, played } = progress;
+  const items = useEpisodeMenuItems(episode, { played, started, canDownload, removable });
 
   const meta = [
     showPodcast ? episode.podcastTitle : null,
     formatPublished(episode.publishedAt),
-    played
-      ? "Played"
-      : started
-        ? `${formatLength(remaining)} left`
-        : formatLength(episode.durationSeconds),
+    episodeStatus(episode, progress),
   ].filter(Boolean);
 
   return (
@@ -295,14 +333,7 @@ export function EpisodeRow({
         ) : null}
       </div>
       <div className="podcast-episode__actions">
-        <button
-          type="button"
-          className="podcast-play"
-          aria-label={`${playing ? "Pause" : "Play"} ${episode.title}`}
-          onClick={() => (playing ? player.pause() : player.play(episode))}
-        >
-          {playing ? <Pause aria-hidden="true" /> : <Play aria-hidden="true" />}
-        </button>
+        <EpisodePlayButton episode={episode} />
         <LibraryItemMenu
           label={episode.title}
           contextMenu={false}

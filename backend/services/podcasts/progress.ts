@@ -81,6 +81,76 @@ function followUp(userId: number, episodeId: number) {
   }
 }
 
+const savedProgress = (userId: number, episodeId: number) => {
+  const row = statements.get.get(userId, episodeId);
+  if (!row) throw new Error("Saved podcast progress is missing");
+  return row;
+};
+
+const progressState = (
+  update: ProgressUpdate,
+  stored: PodcastProgressRow | undefined,
+  fallbackDuration: number | null,
+) => {
+  const duration = update.durationSeconds ?? stored?.duration_seconds ?? fallbackDuration;
+  const position = Math.max(0, finite(update.positionSeconds));
+  const reached =
+    duration != null && duration > 0 && position >= duration - COMPLETE_WITHIN_SECONDS;
+  return { duration, position, completed: update.ended === true || reached };
+};
+
+const recordSession = (
+  userId: number,
+  episodeId: number,
+  stored: PodcastProgressRow | undefined,
+  position: number,
+  now: number,
+) => {
+  const advanced = stored ? position - stored.position_seconds : 0;
+  const seconds = Math.min(MAX_SECONDS_PER_UPDATE, Math.max(0, Math.round(advanced)));
+  const session = statements.recentSession.get(userId, episodeId, now - SESSION_GAP_MS);
+  if (session) statements.extendSession.run(seconds, now, session.id);
+  else statements.addSession.run(userId, episodeId, now, seconds);
+};
+
+const carriedFields = (
+  stored: PodcastProgressRow | undefined,
+  completed: boolean,
+  now: number,
+  clientTime: number,
+) => {
+  const previousCompletedAt = stored?.completed_at ?? null;
+  return {
+    played: completed || stored?.played === 1 ? 1 : 0,
+    completed_at: completed ? (previousCompletedAt ?? now) : previousCompletedAt,
+    updated_at: Math.max(clientTime, stored?.updated_at ?? 0),
+  };
+};
+
+const upsertRow = (
+  ctx: {
+    userId: number;
+    episodeId: number;
+    update: ProgressUpdate;
+    stored: PodcastProgressRow | undefined;
+    now: number;
+    clientTime: number;
+  },
+  state: ReturnType<typeof progressState>,
+) => {
+  const { userId, episodeId, update, stored, now, clientTime } = ctx;
+  const { duration, position, completed } = state;
+  return {
+    user_id: userId,
+    episode_id: episodeId,
+    position: update.ended ? (duration ?? position) : position,
+    duration: duration ?? null,
+    listened_at: now,
+    device_id: update.deviceId ?? null,
+    ...carriedFields(stored, completed, now, clientTime),
+  };
+};
+
 export const saveProgress = db.transaction(
   (userId: number, episodeId: number, update: ProgressUpdate, now: number = Date.now()) => {
     const episode = statements.episode.get(episodeId);
@@ -89,35 +159,14 @@ export const saveProgress = db.transaction(
     const clientTime = Math.min(finite(update.clientTime, now), now + MAX_CLOCK_SKEW_MS);
     if (stored && clientTime < stored.updated_at) return { row: stored, applied: false };
 
-    const duration = update.durationSeconds ?? stored?.duration_seconds ?? episode.duration_seconds;
-    const position = Math.max(0, finite(update.positionSeconds));
-    const reached =
-      duration != null && duration > 0 && position >= duration - COMPLETE_WITHIN_SECONDS;
-    const completed = update.ended === true || reached;
+    const state = progressState(update, stored, episode.duration_seconds);
+    const { position, completed } = state;
     const wasPlayed = stored?.played === 1;
-    const played = completed || wasPlayed;
-
-    const row = {
-      user_id: userId,
-      episode_id: episodeId,
-      position: update.ended ? (duration ?? position) : position,
-      duration: duration ?? null,
-      played: played ? 1 : 0,
-      completed_at: completed ? (stored?.completed_at ?? now) : (stored?.completed_at ?? null),
-      listened_at: now,
-      updated_at: Math.max(clientTime, stored?.updated_at ?? 0),
-      device_id: update.deviceId ?? null,
-    };
-    statements.upsert.run(row);
-
-    const advanced = stored ? position - stored.position_seconds : 0;
-    const seconds = Math.min(MAX_SECONDS_PER_UPDATE, Math.max(0, Math.round(advanced)));
-    const session = statements.recentSession.get(userId, episodeId, now - SESSION_GAP_MS);
-    if (session) statements.extendSession.run(seconds, now, session.id);
-    else statements.addSession.run(userId, episodeId, now, seconds);
+    statements.upsert.run(upsertRow({ userId, episodeId, update, stored, now, clientTime }, state));
+    recordSession(userId, episodeId, stored, position, now);
 
     if (completed && !wasPlayed) followUp(userId, episodeId);
-    return { row: statements.get.get(userId, episodeId)!, applied: true };
+    return { row: savedProgress(userId, episodeId), applied: true };
   },
 );
 
@@ -139,7 +188,7 @@ export const markPlayed = db.transaction(
       device_id: null,
     });
     followUp(userId, episodeId);
-    return statements.get.get(userId, episodeId)!;
+    return savedProgress(userId, episodeId);
   },
 );
 
@@ -147,7 +196,7 @@ export const markUnplayed = db.transaction(
   (userId: number, episodeId: number, now: number = Date.now()) => {
     if (!statements.get.get(userId, episodeId)) return null;
     statements.clearPlayed.run(now, userId, episodeId);
-    return statements.get.get(userId, episodeId)!;
+    return savedProgress(userId, episodeId);
   },
 );
 

@@ -31,6 +31,18 @@ type TextKey =
 const QUERY_KEY = ["settings", "oidc"] as const;
 const LOCKED_NOTE = "Set by an environment variable.";
 
+const AUTH_METHODS = ["client_secret_basic", "client_secret_post", "none"] as const;
+const ROLES = ["user", "admin"] as const;
+
+const toAuthMethod = (value: string) =>
+  AUTH_METHODS.find((method) => method === value) ?? AUTH_METHODS[0];
+const toRole = (value: string) => ROLES.find((role) => role === value) ?? ROLES[0];
+
+function secretHelp(view: OidcView) {
+  if (view.locked.clientSecret) return LOCKED_NOTE;
+  return view.clientSecretSet ? "A secret is saved. Enter a new one to replace it." : undefined;
+}
+
 export const oidcCallbackUrl = () => serverUrl("/sso/callback");
 
 export const useOidcSettings = () =>
@@ -39,6 +51,54 @@ export const useOidcSettings = () =>
     queryFn: ({ signal }) => parseResponse(oidcSettingsClient.$get({}, { init: { signal } })),
     staleTime: 30_000,
   });
+
+function SaveBar({
+  view,
+  enabled,
+  error,
+  isSuccess,
+  isPending,
+  onSave,
+}: {
+  view: OidcView;
+  enabled: boolean;
+  error: Error | null;
+  isSuccess: boolean;
+  isPending: boolean;
+  onSave: (clearClientSecret: boolean) => void;
+}) {
+  return (
+    <>
+      {error ? <SettingsNote tone="error">{error.message}</SettingsNote> : null}
+      {enabled && !view.configured ? (
+        <SettingsNote tone="warning">
+          Sign-in stays off until the issuer, client ID, client secret, and redirect URI are saved.
+        </SettingsNote>
+      ) : null}
+      <SettingsActions status={isSuccess ? { tone: "success", message: "Saved" } : null}>
+        <button
+          type="button"
+          className="btn btn-primary btn-sm"
+          disabled={isPending}
+          onClick={() => onSave(false)}
+        >
+          {isPending ? <DotLoader size="xs" label={null} /> : null}
+          Save
+        </button>
+        {view.clientSecretSet && !view.locked.clientSecret ? (
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            disabled={isPending}
+            onClick={() => onSave(true)}
+          >
+            Remove saved secret
+          </button>
+        ) : null}
+      </SettingsActions>
+    </>
+  );
+}
 
 function OidcForm({ view }: { view: OidcView }) {
   const [enabled, setEnabled] = useState(view.enabled);
@@ -64,8 +124,8 @@ function OidcForm({ view }: { view: OidcView }) {
           json: {
             enabled,
             ...text,
-            tokenEndpointAuthMethod: authMethod as "client_secret_basic",
-            defaultRole: defaultRole as "user",
+            tokenEndpointAuthMethod: toAuthMethod(authMethod),
+            defaultRole: toRole(defaultRole),
             ...(secret && { clientSecret: secret }),
             ...(clearClientSecret && { clearClientSecret }),
           },
@@ -132,17 +192,7 @@ function OidcForm({ view }: { view: OidcView }) {
           help: "Used for discovery. For PocketID, its base URL.",
         })}
         {field("clientId", "Client ID")}
-        <SettingsRow
-          label="Client secret"
-          htmlFor="oidc-client-secret"
-          help={
-            view.locked.clientSecret
-              ? LOCKED_NOTE
-              : view.clientSecretSet
-                ? "A secret is saved. Enter a new one to replace it."
-                : undefined
-          }
-        >
+        <SettingsRow label="Client secret" htmlFor="oidc-client-secret" help={secretHelp(view)}>
           <SettingsInput
             id="oidc-client-secret"
             type="password"
@@ -212,38 +262,24 @@ function OidcForm({ view }: { view: OidcView }) {
           help: "Comma-separated groups that give the admin role.",
         })}
       </SettingsGroup>
-      {save.isError ? (
-        <SettingsNote tone="error">
-          {save.error instanceof Error ? save.error.message : "Couldn't save."}
-        </SettingsNote>
-      ) : null}
-      {enabled && !view.configured ? (
-        <SettingsNote tone="warning">
-          Sign-in stays off until the issuer, client ID, client secret, and redirect URI are saved.
-        </SettingsNote>
-      ) : null}
-      <SettingsActions status={save.isSuccess ? { tone: "success", message: "Saved" } : null}>
-        <button
-          type="button"
-          className="btn btn-primary btn-sm"
-          disabled={save.isPending}
-          onClick={() => save.mutate(false)}
-        >
-          {save.isPending ? <DotLoader size="xs" label={null} /> : null}
-          Save
-        </button>
-        {view.clientSecretSet && !view.locked.clientSecret ? (
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            disabled={save.isPending}
-            onClick={() => save.mutate(true)}
-          >
-            Remove saved secret
-          </button>
-        ) : null}
-      </SettingsActions>
+      <SaveBar
+        view={view}
+        enabled={enabled}
+        error={save.isError ? save.error : null}
+        isSuccess={save.isSuccess}
+        isPending={save.isPending}
+        onSave={save.mutate}
+      />
     </>
+  );
+}
+
+function OidcPlaceholder({ isError }: { isError: boolean }) {
+  if (isError) return <SettingsNote tone="warning">Couldn&apos;t load OIDC settings.</SettingsNote>;
+  return (
+    <p className="settings-loading">
+      <DotLoader size="sm" label={null} /> Loading…
+    </p>
   );
 }
 
@@ -251,15 +287,7 @@ export function OidcPage() {
   const query = useOidcSettings();
   return (
     <SettingsPage title="Single sign-on (OIDC)" back="Users">
-      {query.data ? (
-        <OidcForm view={query.data} />
-      ) : query.isError ? (
-        <SettingsNote tone="warning">Couldn&apos;t load OIDC settings.</SettingsNote>
-      ) : (
-        <p className="settings-loading">
-          <DotLoader size="sm" label={null} /> Loading…
-        </p>
-      )}
+      {query.data ? <OidcForm view={query.data} /> : <OidcPlaceholder isError={query.isError} />}
     </SettingsPage>
   );
 }

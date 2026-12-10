@@ -72,7 +72,7 @@ export const transmissionSettings = Object.freeze({
 type TransmissionConfig = Record<string, unknown> | null;
 
 function getSettings(config: TransmissionConfig) {
-  const transmission = config || dbOps.getSettings()?.integrations?.transmission || {};
+  const transmission = config || dbOps.getSettings().integrations.transmission || {};
   return {
     enabled: transmission.enabled === true,
     url: normalizeBaseUrl(transmission.url),
@@ -148,7 +148,7 @@ function mapKeys(value: unknown, rename: (name: string) => string): unknown {
 }
 
 const toJsonRpc = (args: Record<string, unknown>) => {
-  const params = mapKeys(args, snake) as Record<string, unknown>;
+  const params = v.parse(v.record(v.string(), v.unknown()), mapKeys(args, snake));
   if (Array.isArray(args.fields)) params.fields = args.fields.map((field) => snake(String(field)));
   return params;
 };
@@ -160,24 +160,38 @@ const rpcUrl = (settings: Settings) =>
   settings.url.endsWith("/rpc") ? settings.url : `${settings.url}/transmission/rpc`;
 const account = (settings: Settings) => `${rpcUrl(settings)}\0${settings.username}`;
 
+function post(settings: Settings, method: string, args: Record<string, unknown>) {
+  const known = connection?.account === account(settings) ? connection : null;
+  const jsonRpc = known?.jsonRpc === true;
+  const response = http.post(
+    rpcUrl(settings),
+    jsonRpc
+      ? { jsonrpc: "2.0", method: snake(method), params: toJsonRpc(args), id: 1 }
+      : { method, arguments: args },
+    {
+      timeoutMs: 30000,
+      okStatus: () => true,
+      basicAuth: settings.username
+        ? { username: settings.username, password: settings.password }
+        : undefined,
+      headers: known ? { "X-Transmission-Session-Id": known.id } : {},
+    },
+  );
+  return { response, jsonRpc };
+}
+
+function assertUsable(status: number, method: string) {
+  if (status === 401) throw new Error("Transmission rejected the username or password");
+  if (status === 403)
+    throw new Error("Transmission refused Aurral. Check its RPC whitelist and host whitelist");
+  if (status >= 400) throw new Error(`Transmission answered ${method} with HTTP ${status}`);
+}
+
 async function call(settings: Settings, method: string, args: Record<string, unknown> = {}) {
   for (let attempt = 0; attempt < 2; attempt++) {
-    const known = connection?.account === account(settings) ? connection : null;
-    const jsonRpc = known?.jsonRpc === true;
-    const response = await http.post(
-      rpcUrl(settings),
-      jsonRpc
-        ? { jsonrpc: "2.0", method: snake(method), params: toJsonRpc(args), id: 1 }
-        : { method, arguments: args },
-      {
-        timeoutMs: 30000,
-        okStatus: () => true,
-        basicAuth: settings.username
-          ? { username: settings.username, password: settings.password }
-          : undefined,
-        headers: known ? { "X-Transmission-Session-Id": known.id } : {},
-      },
-    );
+    const sent = post(settings, method, args);
+    const { jsonRpc } = sent;
+    const response = await sent.response;
     if (response.status === 409) {
       connection = {
         account: account(settings),
@@ -186,11 +200,7 @@ async function call(settings: Settings, method: string, args: Record<string, unk
       };
       continue;
     }
-    if (response.status === 401) throw new Error("Transmission rejected the username or password");
-    if (response.status === 403)
-      throw new Error("Transmission refused Aurral. Check its RPC whitelist and host whitelist");
-    if (response.status >= 400)
-      throw new Error(`Transmission answered ${method} with HTTP ${response.status}`);
+    assertUsable(response.status, method);
     const body = readOne(envelope, mapKeys(response.data, camel), {
       service: "Transmission",
       endpoint: method,

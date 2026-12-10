@@ -20,6 +20,8 @@ import {
   usePodcastEpisodes,
   useRefreshPodcast,
   type EpisodeFilter,
+  type Podcast,
+  type PodcastEpisode,
   type EpisodeSort,
 } from "../../hooks/usePodcasts";
 import { PodcastSettingsDialog, UnfollowDialog } from "./PodcastSettingsDialog";
@@ -46,12 +48,220 @@ const EMPTY_MESSAGES: Record<EpisodeFilter, string> = {
   played: "You haven't finished any episodes yet.",
 };
 
+type Dialog = "settings" | "unfollow" | null;
+
+const playLabel = (resume: boolean, next: boolean) => {
+  if (resume) return "Continue";
+  if (next) return "Play next episode";
+  return "Play latest";
+};
+
+function pickTarget(episodes: PodcastEpisode[]) {
+  const next = episodes.find((episode) => !episode.progress.played);
+  const resume = episodes.find(
+    (episode) => !episode.progress.played && episode.progress.positionSeconds > 5,
+  );
+  return { next, resume, target: resume ?? next ?? episodes[0] };
+}
+
+function PlayTargetButton({
+  target,
+  resume,
+  next,
+}: {
+  target: PodcastEpisode | undefined;
+  resume: boolean;
+  next: boolean;
+}) {
+  const player = usePodcastPlayer();
+  if (!target) return null;
+  return (
+    <button type="button" className="btn btn-primary" onClick={() => player.play(target)}>
+      <Play className="artist-icon-sm" aria-hidden="true" />
+      {playLabel(resume, next)}
+    </button>
+  );
+}
+
+function SharedEpisode({ episode }: { episode: PodcastEpisode }) {
+  return (
+    <section className="podcast-section" aria-label="Shared episode">
+      <h2 className="podcast-section__title">Shared with you</h2>
+      <EpisodeRow episode={episode} />
+    </section>
+  );
+}
+
+function PodcastDialogs({
+  dialog,
+  podcast,
+  onClose,
+}: {
+  dialog: Dialog;
+  podcast: Podcast;
+  onClose: () => void;
+}) {
+  if (dialog === "settings" && podcast.follow) {
+    return <PodcastSettingsDialog podcast={podcast} follow={podcast.follow} onClose={onClose} />;
+  }
+  if (dialog === "unfollow") return <UnfollowDialog podcast={podcast} onClose={onClose} />;
+  return null;
+}
+
+function HeroDescription({ text }: { text: string }) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <div>
+      <p className={`podcast-hero__description${expanded ? "" : " is-clamped"}`}>{text}</p>
+      {text.length > 220 ? (
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((value) => !value)}
+        >
+          {expanded ? "Show less" : "Show more"}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+function FollowActions({
+  podcast,
+  onDialog,
+}: {
+  podcast: Podcast;
+  onDialog: (dialog: Dialog) => void;
+}) {
+  const follow = useFollowPodcast();
+  if (!podcast.follow) {
+    return (
+      <button
+        type="button"
+        className="btn btn-secondary"
+        disabled={follow.isPending}
+        onClick={() => follow.mutate({ id: podcast.id })}
+      >
+        Follow
+      </button>
+    );
+  }
+  return (
+    <>
+      <button type="button" className="btn btn-secondary" onClick={() => onDialog("unfollow")}>
+        Following
+      </button>
+      <button type="button" className="btn btn-ghost" onClick={() => onDialog("settings")}>
+        <Settings className="artist-icon-sm" aria-hidden="true" />
+        Download settings
+      </button>
+    </>
+  );
+}
+
+function ShareMenu({ podcast }: { podcast: Podcast }) {
+  const { showError, showSuccess } = useToast();
+  return (
+    <LibraryItemMenu
+      label={podcast.title}
+      contextMenu={false}
+      triggerIcon={<Share aria-hidden="true" />}
+      triggerLabel="Share"
+      triggerClassName="btn btn-ghost btn-icon"
+      items={[
+        {
+          id: "copy-feed",
+          label: "Copy RSS feed URL",
+          description: "Works in any podcast app",
+          onSelect: async () => {
+            if (podcast.feed.url && (await copyText(podcast.feed.url))) {
+              showSuccess("Feed URL copied");
+            } else showError("Couldn't copy the feed URL");
+          },
+        },
+        {
+          id: "copy-link",
+          label: "Copy link to this show",
+          description: "Opens it for people on this server",
+          onSelect: async () => {
+            const link = showLink(window.location.origin, getAppBasePath(), podcast.id);
+            if (await copyText(link)) showSuccess("Link copied");
+            else showError("Couldn't copy the link");
+          },
+        },
+      ]}
+    />
+  );
+}
+
+function FeedStatus({ feed, categories }: Pick<Podcast, "feed" | "categories">) {
+  const feedFailed = Boolean(feed.error);
+  return (
+    <p className="podcast-feed-status" data-tone={feedFailed ? "danger" : undefined}>
+      {feedFailed ? (
+        <>
+          <AlertCircle className="artist-icon-xs" aria-hidden="true" /> Last refresh failed:{" "}
+          {feed.error}.{" "}
+        </>
+      ) : null}
+      {feed.lastSuccessAt
+        ? `Last updated ${formatPublished(feed.lastSuccessAt)}`
+        : "Not refreshed yet"}
+      {categories.length ? ` · ${categories.join(", ")}` : ""}
+    </p>
+  );
+}
+
+function EpisodeResults({
+  query,
+  episodes,
+  filter,
+}: {
+  query: ReturnType<typeof usePodcastEpisodes>;
+  episodes: PodcastEpisode[];
+  filter: EpisodeFilter;
+}) {
+  if (query.isPending) return <SkeletonFeedPage label="Loading episodes" />;
+  if (query.isError) {
+    return (
+      <StatePanel
+        role="alert"
+        icon={<AlertCircle />}
+        title="Couldn't load episodes"
+        onRetry={() => void query.refetch()}
+        retrying={query.isFetching}
+      />
+    );
+  }
+  if (!episodes.length) return <StatePanel icon={<Mic />} title={EMPTY_MESSAGES[filter]} />;
+  return (
+    <>
+      <div className="podcast-episodes" role="list">
+        {episodes.map((episode) => (
+          <div role="listitem" key={episode.id}>
+            <EpisodeRow episode={episode} />
+          </div>
+        ))}
+      </div>
+      {query.hasNextPage ? (
+        <button
+          type="button"
+          className="btn btn-secondary"
+          disabled={query.isFetchingNextPage}
+          onClick={() => void query.fetchNextPage()}
+        >
+          Show more episodes
+        </button>
+      ) : null}
+    </>
+  );
+}
+
 export default function PodcastDetailPage() {
   const { id: rawId } = useParams();
   const id = Number(rawId);
-  const player = usePodcastPlayer();
   const { search } = useLocation();
-  const { showError, showSuccess } = useToast();
   const sharedId = sharedEpisodeId(search, id);
   const sharedEpisode = usePodcastEpisode(sharedId).data?.episode;
   const podcastQuery = usePodcast(id);
@@ -60,10 +270,8 @@ export default function PodcastDetailPage() {
 
   const [filter, setFilter] = useState<EpisodeFilter>("all");
   const [sort, setSort] = useState<EpisodeSort>("newest");
-  const [expanded, setExpanded] = useState(false);
-  const [dialog, setDialog] = useState<"settings" | "unfollow" | null>(null);
+  const [dialog, setDialog] = useState<Dialog>(null);
   const episodesQuery = usePodcastEpisodes(id, filter, sort);
-  const follow = useFollowPodcast();
   const refresh = useRefreshPodcast();
   const episodes = useMemo(
     () => episodesQuery.data?.pages.flatMap((page) => page.episodes) ?? [],
@@ -87,13 +295,7 @@ export default function PodcastDetailPage() {
     );
   }
 
-  const following = podcast.follow;
-  const next = episodes.find((episode) => !episode.progress.played);
-  const resume = episodes.find(
-    (episode) => !episode.progress.played && episode.progress.positionSeconds > 5,
-  );
-  const target = resume ?? next ?? episodes[0];
-  const feedFailed = Boolean(podcast.feed.error);
+  const { next, resume, target } = pickTarget(episodes);
 
   return (
     <div className="podcast-page">
@@ -104,87 +306,11 @@ export default function PodcastDetailPage() {
           {podcast.publisher ? (
             <p className="podcast-hero__publisher">{podcast.publisher}</p>
           ) : null}
-          {podcast.description ? (
-            <div>
-              <p className={`podcast-hero__description${expanded ? "" : " is-clamped"}`}>
-                {podcast.description}
-              </p>
-              {podcast.description.length > 220 ? (
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  aria-expanded={expanded}
-                  onClick={() => setExpanded((value) => !value)}
-                >
-                  {expanded ? "Show less" : "Show more"}
-                </button>
-              ) : null}
-            </div>
-          ) : null}
+          {podcast.description ? <HeroDescription text={podcast.description} /> : null}
           <div className="podcast-hero__actions">
-            {target ? (
-              <button type="button" className="btn btn-primary" onClick={() => player.play(target)}>
-                <Play className="artist-icon-sm" aria-hidden="true" />
-                {resume ? "Continue" : next ? "Play next episode" : "Play latest"}
-              </button>
-            ) : null}
-            {following ? (
-              <>
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={() => setDialog("unfollow")}
-                >
-                  Following
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-ghost"
-                  onClick={() => setDialog("settings")}
-                >
-                  <Settings className="artist-icon-sm" aria-hidden="true" />
-                  Download settings
-                </button>
-              </>
-            ) : (
-              <button
-                type="button"
-                className="btn btn-secondary"
-                disabled={follow.isPending}
-                onClick={() => follow.mutate({ id: podcast.id })}
-              >
-                Follow
-              </button>
-            )}
-            <LibraryItemMenu
-              label={podcast.title}
-              contextMenu={false}
-              triggerIcon={<Share aria-hidden="true" />}
-              triggerLabel="Share"
-              triggerClassName="btn btn-ghost btn-icon"
-              items={[
-                {
-                  id: "copy-feed",
-                  label: "Copy RSS feed URL",
-                  description: "Works in any podcast app",
-                  onSelect: async () => {
-                    if (podcast.feed.url && (await copyText(podcast.feed.url))) {
-                      showSuccess("Feed URL copied");
-                    } else showError("Couldn't copy the feed URL");
-                  },
-                },
-                {
-                  id: "copy-link",
-                  label: "Copy link to this show",
-                  description: "Opens it for people on this server",
-                  onSelect: async () => {
-                    const link = showLink(window.location.origin, getAppBasePath(), podcast.id);
-                    if (await copyText(link)) showSuccess("Link copied");
-                    else showError("Couldn't copy the link");
-                  },
-                },
-              ]}
-            />
+            <PlayTargetButton target={target} resume={Boolean(resume)} next={Boolean(next)} />
+            <FollowActions podcast={podcast} onDialog={setDialog} />
+            <ShareMenu podcast={podcast} />
             <TooltipButton
               label="Check for new episodes"
               className="btn btn-ghost btn-icon"
@@ -194,27 +320,11 @@ export default function PodcastDetailPage() {
               <RefreshCw className="artist-icon-sm" aria-hidden="true" />
             </TooltipButton>
           </div>
-          <p className="podcast-feed-status" data-tone={feedFailed ? "danger" : undefined}>
-            {feedFailed ? (
-              <>
-                <AlertCircle className="artist-icon-xs" aria-hidden="true" /> Last refresh failed:{" "}
-                {podcast.feed.error}.{" "}
-              </>
-            ) : null}
-            {podcast.feed.lastSuccessAt
-              ? `Last updated ${formatPublished(podcast.feed.lastSuccessAt)}`
-              : "Not refreshed yet"}
-            {podcast.categories.length ? ` · ${podcast.categories.join(", ")}` : ""}
-          </p>
+          <FeedStatus feed={podcast.feed} categories={podcast.categories} />
         </div>
       </header>
 
-      {sharedEpisode && sharedEpisode.podcastId === podcast.id ? (
-        <section className="podcast-section" aria-label="Shared episode">
-          <h2 className="podcast-section__title">Shared with you</h2>
-          <EpisodeRow episode={sharedEpisode} />
-        </section>
-      ) : null}
+      {sharedEpisode?.podcastId === podcast.id ? <SharedEpisode episode={sharedEpisode} /> : null}
 
       <section className="podcast-section" aria-label="Episodes">
         <div className="podcast-toolbar">
@@ -233,51 +343,10 @@ export default function PodcastDetailPage() {
           </div>
           <Select aria-label="Sort episodes" value={sort} options={SORTS} onChange={setSort} />
         </div>
-        {episodesQuery.isPending ? (
-          <SkeletonFeedPage label="Loading episodes" />
-        ) : episodesQuery.isError ? (
-          <StatePanel
-            role="alert"
-            icon={<AlertCircle />}
-            title="Couldn't load episodes"
-            onRetry={() => void episodesQuery.refetch()}
-            retrying={episodesQuery.isFetching}
-          />
-        ) : episodes.length ? (
-          <>
-            <div className="podcast-episodes" role="list">
-              {episodes.map((episode) => (
-                <div role="listitem" key={episode.id}>
-                  <EpisodeRow episode={episode} />
-                </div>
-              ))}
-            </div>
-            {episodesQuery.hasNextPage ? (
-              <button
-                type="button"
-                className="btn btn-secondary"
-                disabled={episodesQuery.isFetchingNextPage}
-                onClick={() => void episodesQuery.fetchNextPage()}
-              >
-                Show more episodes
-              </button>
-            ) : null}
-          </>
-        ) : (
-          <StatePanel icon={<Mic />} title={EMPTY_MESSAGES[filter]} />
-        )}
+        <EpisodeResults query={episodesQuery} episodes={episodes} filter={filter} />
       </section>
 
-      {dialog === "settings" && following ? (
-        <PodcastSettingsDialog
-          podcast={podcast}
-          follow={following}
-          onClose={() => setDialog(null)}
-        />
-      ) : null}
-      {dialog === "unfollow" ? (
-        <UnfollowDialog podcast={podcast} onClose={() => setDialog(null)} />
-      ) : null}
+      <PodcastDialogs dialog={dialog} podcast={podcast} onClose={() => setDialog(null)} />
     </div>
   );
 }

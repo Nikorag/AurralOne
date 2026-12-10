@@ -80,6 +80,30 @@ const asNodes = (value: unknown): XmlNode[] =>
     (entry): entry is XmlNode => typeof entry === "object" && entry !== null,
   );
 
+interface ItunesItem {
+  duration: number | null;
+  season: number | null;
+  episode: number | null;
+  chapters: string | null;
+}
+
+const NO_ITUNES: ItunesItem = { duration: null, season: null, episode: null, chapters: null };
+
+const itemKey = (item: XmlNode) => {
+  const [enclosure] = asNodes(item.enclosure);
+  return String(asNodes(item.guid)[0]?.["#text"] ?? item.guid ?? enclosure?.["@_url"] ?? "").trim();
+};
+
+const itunesItem = (item: XmlNode): ItunesItem => {
+  const chapters = asNodes(item["podcast:chapters"])[0]?.["@_url"];
+  return {
+    duration: parseDuration(item["itunes:duration"]),
+    season: positiveInt(item["itunes:season"]),
+    episode: positiveInt(item["itunes:episode"]),
+    chapters: chapters == null ? null : String(chapters),
+  };
+};
+
 const itunesDetails = (xml: string) => {
   const parser = new XMLParser({
     ignoreAttributes: false,
@@ -90,77 +114,93 @@ const itunesDetails = (xml: string) => {
   const parsed: unknown = parser.parse(xml);
   const [root] = asNodes(parsed);
   const [channel] = asNodes(asNodes(root?.rss)[0]?.channel);
-  const items = new Map<
-    string,
-    {
-      duration: number | null;
-      season: number | null;
-      episode: number | null;
-      chapters: string | null;
-    }
-  >();
+  const items = new Map<string, ItunesItem>();
   for (const item of asNodes(channel?.item)) {
-    const [enclosure] = asNodes(item.enclosure);
-    const key = String(
-      (asNodes(item.guid)[0]?.["#text"] ?? item.guid ?? enclosure?.["@_url"] ?? "") as string,
-    ).trim();
-    if (!key) continue;
-    items.set(key, {
-      duration: parseDuration(item["itunes:duration"]),
-      season: positiveInt(item["itunes:season"]),
-      episode: positiveInt(item["itunes:episode"]),
-      chapters: asNodes(item["podcast:chapters"])[0]?.["@_url"]?.toString() ?? null,
-    });
+    const key = itemKey(item);
+    if (key) items.set(key, itunesItem(item));
   }
   return { author: text(channel?.["itunes:author"], 200) || null, items };
 };
 
-export function parsePodcastFeed(xml: string, feedUrl: string): ParsedPodcast {
-  let feed: ReturnType<typeof parseFeed>;
+type Feed = ReturnType<typeof parseFeed>;
+type FeedItem = Feed["items"][number];
+type Details = ReturnType<typeof itunesDetails>;
+
+const readFeed = (xml: string) => {
   try {
-    feed = parseFeed(xml);
+    return parseFeed(xml);
   } catch {
     throw new PodcastFeedError("This isn't a valid RSS feed");
   }
-  const title = text(feed.title, 300);
-  if (!title) throw new PodcastFeedError("The feed has no title");
+};
 
-  let details: ReturnType<typeof itunesDetails> | null = null;
+const readDetails = (xml: string) => {
   try {
-    details = itunesDetails(xml);
+    return itunesDetails(xml);
   } catch {
-    details = null;
+    return null;
   }
+};
 
+const findEnclosure = (item: FeedItem, feedUrl: string) => {
+  for (const media of item.media) {
+    const url = httpUrl(media.url, feedUrl);
+    if (url && media.type !== "image" && isAudio(media.mimeType ?? null, url)) {
+      return { media, url };
+    }
+  }
+  return null;
+};
+
+const toEpisode = (
+  item: FeedItem,
+  guid: string,
+  enclosure: NonNullable<ReturnType<typeof findEnclosure>>,
+  itunes: ItunesItem,
+  feedUrl: string,
+): ParsedEpisode => ({
+  guid: guid.slice(0, 500),
+  title: text(item.title, 500) || "Untitled episode",
+  description: text(item.description || item.content, 4000),
+  publishedAt: (item.published || item.updated)?.getTime() ?? null,
+  durationSeconds: itunes.duration,
+  imageUrl: httpUrl(item.image?.url, feedUrl),
+  enclosureUrl: enclosure.url,
+  enclosureType: enclosure.media.mimeType ?? null,
+  enclosureBytes: enclosure.media.length ?? null,
+  season: itunes.season,
+  episodeNumber: itunes.episode,
+  chaptersUrl: httpUrl(itunes.chapters, feedUrl),
+});
+
+const collectEpisodes = (feed: Feed, details: Details | null, feedUrl: string) => {
   const seen = new Set<string>();
   const episodes: ParsedEpisode[] = [];
   for (const item of feed.items) {
-    const enclosure = item.media.find((media) => {
-      const url = httpUrl(media.url, feedUrl);
-      return url && media.type !== "image" && isAudio(media.mimeType ?? null, url);
-    });
-    const enclosureUrl = enclosure && httpUrl(enclosure.url, feedUrl);
-    if (!enclosure || !enclosureUrl) continue;
-    const guid = String(item.id || "").trim() || enclosureUrl;
+    const enclosure = findEnclosure(item, feedUrl);
+    if (!enclosure) continue;
+    const guid = String(item.id || "").trim() || enclosure.url;
     if (seen.has(guid)) continue;
     seen.add(guid);
-    const itunes = details?.items.get(guid) ?? details?.items.get(enclosureUrl);
-    episodes.push({
-      guid: guid.slice(0, 500),
-      title: text(item.title, 500) || "Untitled episode",
-      description: text(item.description || item.content, 4000),
-      publishedAt: (item.published || item.updated)?.getTime() ?? null,
-      durationSeconds: itunes?.duration ?? null,
-      imageUrl: httpUrl(item.image?.url, feedUrl),
-      enclosureUrl,
-      enclosureType: enclosure.mimeType ?? null,
-      enclosureBytes: enclosure.length ?? null,
-      season: itunes?.season ?? null,
-      episodeNumber: itunes?.episode ?? null,
-      chaptersUrl: httpUrl(itunes?.chapters, feedUrl),
-    });
+    const itunes = details?.items.get(guid) ?? details?.items.get(enclosure.url) ?? NO_ITUNES;
+    episodes.push(toEpisode(item, guid, enclosure, itunes, feedUrl));
     if (episodes.length >= MAX_EPISODES) break;
   }
+  return episodes;
+};
+
+const feedCategories = (feed: Feed) =>
+  [...new Set(feed.categories.map((category) => text(category.label || category.term, 80)))]
+    .filter(Boolean)
+    .slice(0, 10);
+
+export function parsePodcastFeed(xml: string, feedUrl: string): ParsedPodcast {
+  const feed = readFeed(xml);
+  const title = text(feed.title, 300);
+  if (!title) throw new PodcastFeedError("The feed has no title");
+
+  const details = readDetails(xml);
+  const episodes = collectEpisodes(feed, details, feedUrl);
   if (!episodes.length) throw new PodcastFeedError("The feed has no audio episodes");
 
   return {
@@ -170,11 +210,7 @@ export function parsePodcastFeed(xml: string, feedUrl: string): ParsedPodcast {
     imageUrl: httpUrl(feed.image?.url, feedUrl),
     language: text(feed.language, 20) || null,
     websiteUrl: httpUrl(feed.url, feedUrl),
-    categories: [
-      ...new Set(feed.categories.map((category) => text(category.label || category.term, 80))),
-    ]
-      .filter(Boolean)
-      .slice(0, 10),
+    categories: feedCategories(feed),
     episodes,
   };
 }

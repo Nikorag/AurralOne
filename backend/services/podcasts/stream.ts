@@ -29,7 +29,7 @@ export async function streamEpisode(
   const controller = new AbortController();
   res.once("close", () => controller.abort());
   const range = typeof req.headers.range === "string" ? req.headers.range : undefined;
-  let sent = false;
+  const response = { sent: false };
   try {
     await http.get(row.enclosure_url, {
       publicOnly: true,
@@ -50,13 +50,13 @@ export async function streamEpisode(
           if (value) res.setHeader(name, value);
         }
         if (!headers.get("accept-ranges")) res.setHeader("Accept-Ranges", "none");
-        sent = true;
+        response.sent = true;
         if (req.method === "HEAD" || status === 416) {
           res.end();
           return;
         }
         await new Promise<void>((resolve, reject) => {
-          const source = Readable.fromWeb(body as Parameters<typeof Readable.fromWeb>[0]);
+          const source = Readable.from(body, { objectMode: false });
           source.once("error", reject);
           res.once("close", resolve);
           source.pipe(res);
@@ -66,7 +66,7 @@ export async function streamEpisode(
     });
     return "sent";
   } catch {
-    if (sent) {
+    if (response.sent) {
       res.destroy();
       return "sent";
     }

@@ -28,15 +28,23 @@ export const CONTENT_TYPES: Record<string, string> = {
 
 const SNIFF_BYTES = 12;
 
+const isAdtsAac = (first: number, second: number) =>
+  first === 0xff && second >= 0xf0 && (second & 0x06) === 0;
+
+const isMpegAudio = (first: number, second: number) => first === 0xff && (second & 0xe0) === 0xe0;
+
 export function sniffAudio(head: Buffer) {
   const ascii = (start: number, end: number) => head.subarray(start, end).toString("latin1");
+  const first = head[0] ?? 0;
+  const second = head[1] ?? 0;
   if (ascii(0, 3) === "ID3") return "mp3";
-  if (head[0] === 0xff && (head[1] ?? 0) >= 0xf0 && ((head[1] ?? 0) & 0x06) === 0) return "aac";
-  if (head[0] === 0xff && ((head[1] ?? 0) & 0xe0) === 0xe0) return "mp3";
+  if (isAdtsAac(first, second)) return "aac";
+  if (isMpegAudio(first, second)) return "mp3";
   if (ascii(4, 8) === "ftyp") return "m4a";
-  if (ascii(0, 4) === "OggS") return "ogg";
-  if (ascii(0, 4) === "fLaC") return "flac";
-  if (ascii(0, 4) === "RIFF" && ascii(8, 12) === "WAVE") return "wav";
+  const magic = ascii(0, 4);
+  if (magic === "OggS") return "ogg";
+  if (magic === "fLaC") return "flac";
+  if (magic === "RIFF" && ascii(8, 12) === "WAVE") return "wav";
   return null;
 }
 
@@ -99,16 +107,110 @@ class StorageFull extends Error {}
 
 const causes = (error: unknown) => {
   const chain: unknown[] = [];
-  for (let current = error; current && chain.length < 5; current = (current as Error).cause) {
+  let current = error;
+  while (current && chain.length < 5) {
     chain.push(current);
+    current = current instanceof Error ? current.cause : undefined;
   }
   return chain;
 };
 
-export async function downloadEpisode(episodeId: number, signal?: AbortSignal) {
-  const episode = statements.episode.get(episodeId);
-  const media = statements.media.get(episodeId);
-  if (!episode || !media) return "missing" as const;
+const downloadResult = v.object({ bytes: v.number(), head: v.instance(Buffer) });
+
+const awaitStorage = (episodeId: number) => {
+  statements.setStatus.run(
+    "awaiting_storage",
+    "The podcast storage limit is full",
+    Date.now(),
+    episodeId,
+  );
+  return "awaiting_storage" as const;
+};
+
+const tooLarge = (allowed: number) =>
+  allowed < MAX_EPISODE_BYTES
+    ? new StorageFull("Not enough podcast storage")
+    : new DownloadRefused("The episode is larger than allowed");
+
+type Episode = NonNullable<ReturnType<typeof statements.episode.get>>;
+
+async function checkAvailable(episodeId: number, needed: number) {
+  if (availableBytes() < needed) await removeUnreferencedMedia();
+  if (availableBytes() < Math.max(needed, 1)) return awaitStorage(episodeId);
+  return null;
+}
+
+function receive(
+  episode: Episode,
+  allowed: number,
+  part: string,
+  hash: ReturnType<typeof createHash>,
+) {
+  return async (body: ReadableStream<Uint8Array>, headers: Headers) => {
+    const declared = Number(headers.get("content-length"));
+    if (declared > allowed) {
+      statements.setSize.run(declared, episode.id);
+      throw tooLarge(allowed);
+    }
+    const total = declared > 0 ? declared : (episode.enclosure_bytes ?? null);
+    let bytes = 0;
+    let reportedAt = 0;
+    let head = Buffer.alloc(0);
+    const limiter = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        bytes += chunk.length;
+        if (head.length < SNIFF_BYTES) head = Buffer.concat([head, chunk]).subarray(0, SNIFF_BYTES);
+        if (bytes > allowed) return callback(tooLarge(allowed));
+        hash.update(chunk);
+        const now = Date.now();
+        if (now - reportedAt >= PROGRESS_EVERY_MS) {
+          reportedAt = now;
+          statements.progress.run(bytes, total, episode.id);
+        }
+        callback(null, chunk);
+      },
+    });
+    await pipeline(Readable.from(body, { objectMode: false }), limiter, createWriteStream(part));
+    return { bytes, head };
+  };
+}
+
+const contentTypeOf = (headers: Record<string, unknown>) =>
+  String(headers["content-type"] ?? "")
+    .split(";")[0]
+    ?.trim()
+    .toLowerCase();
+
+async function fetchToPart(episode: Episode, part: string, allowed: number, signal?: AbortSignal) {
+  const hash = createHash("sha256");
+  const result = await http.get(episode.enclosure_url, {
+    publicOnly: true,
+    signal,
+    timeoutMs: 60_000,
+    bodyTimeoutMs: 6 * HOUR,
+    headers: { Accept: "audio/*, */*;q=0.5" },
+    consume: receive(episode, allowed, part, hash),
+  });
+  const { bytes, head } = v.parse(downloadResult, result.data);
+  const kind = sniffAudio(head);
+  const contentType = contentTypeOf(result.headers);
+  if (!bytes || !kind) throw new DownloadRefused("The download is not an audio file");
+  if (contentType && /^(text\/|application\/(json|xml))/.test(contentType)) {
+    throw new DownloadRefused(`Unexpected content type ${contentType}`);
+  }
+  return { bytes, kind, digest: hash.digest("hex") };
+}
+
+async function failDownload(error: unknown, part: string, episodeId: number) {
+  await fs.rm(part, { force: true });
+  if (causes(error).some((cause) => cause instanceof StorageFull)) return awaitStorage(episodeId);
+  const message = error instanceof Error ? error.message : String(error);
+  statements.setStatus.run("failed", message.slice(0, 300), Date.now(), episodeId);
+  if (causes(error).some((cause) => cause instanceof DownloadRefused)) return "failed" as const;
+  throw error;
+}
+
+async function alreadySettled(episodeId: number, media: { status: string; path: string | null }) {
   if (statements.entitled.get(episodeId)?.n === 0) {
     statements.drop.run(episodeId);
     return "unneeded" as const;
@@ -116,109 +218,43 @@ export async function downloadEpisode(episodeId: number, signal?: AbortSignal) {
   if (media.status === "downloaded" && media.path && (await mediaStore.size(media.path)) !== null) {
     return "downloaded" as const;
   }
+  return null;
+}
+
+function recordDone(episodeId: number, done: { bytes: number; kind: string; digest: string }) {
+  const now = Date.now();
+  statements.done.run(
+    `${episodeId}.${done.kind}`,
+    done.bytes,
+    CONTENT_TYPES[done.kind] ?? "audio/mpeg",
+    done.digest,
+    now,
+    now,
+    episodeId,
+  );
+}
+
+export async function downloadEpisode(episodeId: number, signal?: AbortSignal) {
+  const episode = statements.episode.get(episodeId);
+  const media = statements.media.get(episodeId);
+  if (!episode || !media) return "missing" as const;
+  const settled = await alreadySettled(episodeId, media);
+  if (settled) return settled;
 
   const needed = episode.enclosure_bytes ?? 0;
-  if (availableBytes() < needed) await removeUnreferencedMedia();
-  if (availableBytes() < Math.max(needed, 1)) {
-    statements.setStatus.run(
-      "awaiting_storage",
-      "The podcast storage limit is full",
-      Date.now(),
-      episodeId,
-    );
-    return "awaiting_storage" as const;
-  }
+  const unavailable = await checkAvailable(episodeId, needed);
+  if (unavailable) return unavailable;
   if (statements.claim.run(Date.now(), episodeId).changes === 0) return "claimed" as const;
 
   const part = mediaStore.partPath(episodeId);
   const allowed = Math.min(MAX_EPISODE_BYTES, availableBytes() + needed);
   try {
     await fs.mkdir(mediaStore.root(), { recursive: true });
-    const hash = createHash("sha256");
-    const result = await http.get(episode.enclosure_url, {
-      publicOnly: true,
-      signal,
-      timeoutMs: 60_000,
-      bodyTimeoutMs: 6 * HOUR,
-      headers: { Accept: "audio/*, */*;q=0.5" },
-      consume: async (body, headers) => {
-        const declared = Number(headers.get("content-length"));
-        if (declared > allowed) {
-          statements.setSize.run(declared, episodeId);
-          throw allowed < MAX_EPISODE_BYTES
-            ? new StorageFull("Not enough podcast storage")
-            : new DownloadRefused("The episode is larger than allowed");
-        }
-        const total = declared > 0 ? declared : (episode.enclosure_bytes ?? null);
-        let bytes = 0;
-        let reportedAt = 0;
-        let head = Buffer.alloc(0);
-        const limiter = new Transform({
-          transform(chunk: Buffer, _encoding, callback) {
-            bytes += chunk.length;
-            if (head.length < SNIFF_BYTES)
-              head = Buffer.concat([head, chunk]).subarray(0, SNIFF_BYTES);
-            if (bytes > allowed) {
-              return callback(
-                allowed < MAX_EPISODE_BYTES
-                  ? new StorageFull("Not enough podcast storage")
-                  : new DownloadRefused("The episode is larger than allowed"),
-              );
-            }
-            hash.update(chunk);
-            const now = Date.now();
-            if (now - reportedAt >= PROGRESS_EVERY_MS) {
-              reportedAt = now;
-              statements.progress.run(bytes, total, episodeId);
-            }
-            callback(null, chunk);
-          },
-        });
-        await pipeline(
-          Readable.fromWeb(body as Parameters<typeof Readable.fromWeb>[0]),
-          limiter,
-          createWriteStream(part),
-        );
-        return { bytes, head };
-      },
-    });
-    const { bytes, head } = result.data as { bytes: number; head: Buffer };
-    const kind = sniffAudio(head);
-    const contentType = String(result.headers["content-type"] ?? "")
-      .split(";")[0]
-      ?.trim()
-      .toLowerCase();
-    if (!bytes || !kind) throw new DownloadRefused("The download is not an audio file");
-    if (contentType && /^(text\/|application\/(json|xml))/.test(contentType)) {
-      throw new DownloadRefused(`Unexpected content type ${contentType}`);
-    }
-    const name = `${episodeId}.${kind}`;
-    await mediaStore.commit(part, name);
-    const now = Date.now();
-    statements.done.run(
-      name,
-      bytes,
-      CONTENT_TYPES[kind] ?? "audio/mpeg",
-      hash.digest("hex"),
-      now,
-      now,
-      episodeId,
-    );
+    const done = await fetchToPart(episode, part, allowed, signal);
+    await mediaStore.commit(part, `${episodeId}.${done.kind}`);
+    recordDone(episodeId, done);
     return "downloaded" as const;
   } catch (error) {
-    await fs.rm(part, { force: true });
-    if (causes(error).some((cause) => cause instanceof StorageFull)) {
-      statements.setStatus.run(
-        "awaiting_storage",
-        "The podcast storage limit is full",
-        Date.now(),
-        episodeId,
-      );
-      return "awaiting_storage" as const;
-    }
-    const message = error instanceof Error ? error.message : String(error);
-    statements.setStatus.run("failed", message.slice(0, 300), Date.now(), episodeId);
-    if (causes(error).some((cause) => cause instanceof DownloadRefused)) return "failed" as const;
-    throw error;
+    return await failDownload(error, part, episodeId);
   }
 }

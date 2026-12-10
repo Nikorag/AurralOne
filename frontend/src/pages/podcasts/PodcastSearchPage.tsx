@@ -43,6 +43,39 @@ function AddFeed({ url }: { url: string }) {
   );
 }
 
+function SearchResults({
+  term,
+  isUrl,
+  search,
+}: {
+  term: string;
+  isUrl: boolean;
+  search: ReturnType<typeof usePodcastSearch>;
+}) {
+  if (isUrl) return <AddFeed url={term} />;
+  if (search.isPending && term.length >= 2) return <SkeletonSearchResults />;
+  if (search.isError) {
+    return (
+      <StatePanel
+        role="alert"
+        icon={<Search />}
+        title="Couldn't load search results"
+        message={errorText(search.error, "The podcast directories didn't respond.")}
+        onRetry={() => void search.refetch()}
+        retrying={search.isFetching}
+      />
+    );
+  }
+  if (search.data?.podcasts.length) return <DirectoryResults podcasts={search.data.podcasts} />;
+  return (
+    <StatePanel
+      icon={<Search />}
+      title={term.length >= 2 ? `No podcasts found for "${term}"` : "Search for a podcast"}
+      message="You can also paste a podcast's RSS feed URL to add it directly."
+    />
+  );
+}
+
 export default function PodcastSearchPage() {
   const [params] = useSearchParams();
   const term = (params.get("q") ?? "").trim();
@@ -52,28 +85,7 @@ export default function PodcastSearchPage() {
   return (
     <div className="podcast-page">
       <PodcastsHeader title="Search podcasts" />
-      {isUrl ? (
-        <AddFeed url={term} />
-      ) : search.isPending && term.length >= 2 ? (
-        <SkeletonSearchResults />
-      ) : search.isError ? (
-        <StatePanel
-          role="alert"
-          icon={<Search />}
-          title="Couldn't load search results"
-          message={errorText(search.error, "The podcast directories didn't respond.")}
-          onRetry={() => void search.refetch()}
-          retrying={search.isFetching}
-        />
-      ) : search.data?.podcasts.length ? (
-        <DirectoryResults podcasts={search.data.podcasts} />
-      ) : (
-        <StatePanel
-          icon={<Search />}
-          title={term.length >= 2 ? `No podcasts found for "${term}"` : "Search for a podcast"}
-          message="You can also paste a podcast's RSS feed URL to add it directly."
-        />
-      )}
+      <SearchResults term={term} isUrl={isUrl} search={search} />
     </div>
   );
 }

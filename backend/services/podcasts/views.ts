@@ -72,10 +72,27 @@ const downloadProgress = (done: number | null, total: number | null) =>
     ? null
     : { bytes: done, totalBytes: total, fraction: total ? Math.min(1, done / total) : null };
 
+const MEDIA_STATES = [
+  "pending",
+  "queued",
+  "downloading",
+  "downloaded",
+  "failed",
+  "awaiting_storage",
+] as const;
+
+type MediaState = (typeof MEDIA_STATES)[number];
+
+const isMediaState = (value: string): value is MediaState =>
+  MEDIA_STATES.some((state) => state === value);
+
 const downloadState = (row: EpisodeRow): DownloadState => {
   if (!row.entitlement || !row.media_status) return "feed";
-  return row.media_status as DownloadState;
+  return isMediaState(row.media_status) ? row.media_status : "feed";
 };
+
+const activeState = (status: string): Exclude<DownloadState, "feed" | "downloaded"> =>
+  isMediaState(status) && status !== "downloaded" ? status : "pending";
 
 export const toEpisode = (row: EpisodeRow) => {
   const state = downloadState(row);
@@ -373,7 +390,7 @@ export function activeDownloads(userId: number) {
       podcastId: row.podcast_id,
       podcastTitle: row.podcast_title,
       imageUrl: row.image_url,
-      state: row.status as Exclude<DownloadState, "feed" | "downloaded">,
+      state: activeState(row.status),
       error: row.status === "failed" || row.status === "awaiting_storage" ? row.error : null,
       progress:
         row.status === "downloading" ? downloadProgress(row.progress_bytes, row.total_bytes) : null,

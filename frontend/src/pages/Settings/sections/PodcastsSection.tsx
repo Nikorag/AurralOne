@@ -13,8 +13,14 @@ import "../../../components/podcasts/podcasts.css";
 const GB = 1024 ** 3;
 const INTERVALS = [15, 30, 60, 120, 360, 720, 1440];
 
-const intervalLabel = (minutes: number) =>
-  minutes < 60 ? `${minutes} minutes` : minutes === 60 ? "1 hour" : `${minutes / 60} hours`;
+function intervalLabel(minutes: number) {
+  if (minutes < 60) return `${minutes} minutes`;
+  return minutes === 60 ? "1 hour" : `${minutes / 60} hours`;
+}
+
+type AdminData = NonNullable<ReturnType<typeof usePodcastAdminStatus>["data"]>;
+type SaveAdmin = ReturnType<typeof useSavePodcastAdminSettings>;
+type AdminAction = ReturnType<typeof usePodcastAdminAction>;
 
 function Stat({ label, value }: { label: string; value: string | number }) {
   return (
@@ -23,6 +29,103 @@ function Stat({ label, value }: { label: string; value: string | number }) {
       <span className="podcast-admin__stat-label">{label}</span>
     </div>
   );
+}
+
+function DownloadsGroup({
+  queue,
+  failed,
+  action,
+}: {
+  queue: AdminData["queue"];
+  failed: AdminData["failed"];
+  action: AdminAction;
+}) {
+  return (
+    <SettingsGroup
+      title="Downloads"
+      actions={
+        queue.failed ? (
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={action.isPending}
+            onClick={() => action.mutate("retry-failed")}
+          >
+            Retry failed
+          </button>
+        ) : null
+      }
+    >
+      <div className="podcast-admin__stats">
+        <Stat label="Queued" value={queue.pending} />
+        <Stat label="Downloading" value={queue.downloading} />
+        <Stat label="Waiting for storage" value={queue.awaitingStorage} />
+        <Stat label="Failed" value={queue.failed} />
+      </div>
+      {failed.map((item) => (
+        <SettingsRow
+          key={item.episode_id}
+          label={item.title}
+          help={`${item.podcast} · ${item.error ?? "Unknown error"} · ${item.attempts} attempts`}
+          tone="error"
+        />
+      ))}
+    </SettingsGroup>
+  );
+}
+
+function DirectoriesGroup({
+  settings,
+  providers,
+  save,
+}: {
+  settings: AdminData["settings"];
+  providers: AdminData["providers"];
+  save: SaveAdmin;
+}) {
+  const podcastIndex = providers.find((provider) => provider.id === "podcastindex");
+  return (
+    <SettingsGroup
+      title="Directories"
+      note="Search and browse use these. Adding a show by RSS URL never needs one."
+    >
+      <SettingsRow label="Apple Podcasts" help="Always on. No account needed." />
+      <SettingsRow
+        label="Podcast Index key"
+        htmlFor="podcast-index-key"
+        help={
+          podcastIndex?.available
+            ? "Podcast Index is on."
+            : "Optional. Get a free key at podcastindex.org to add its search, trending and new shows."
+        }
+      >
+        <SettingsCommitInput
+          id="podcast-index-key"
+          value={settings.podcastIndexKey}
+          autoComplete="off"
+          onCommit={(podcastIndexKey) => save.mutate({ podcastIndexKey })}
+        />
+      </SettingsRow>
+      <SettingsRow label="Podcast Index secret" htmlFor="podcast-index-secret">
+        <SettingsCommitInput
+          id="podcast-index-secret"
+          type="password"
+          autoComplete="new-password"
+          placeholder={settings.hasPodcastIndexSecret ? "Saved" : ""}
+          value=""
+          onCommit={(podcastIndexSecret) => {
+            if (podcastIndexSecret) save.mutate({ podcastIndexSecret });
+          }}
+        />
+      </SettingsRow>
+    </SettingsGroup>
+  );
+}
+
+function PodcastsPlaceholder({ isError }: { isError: boolean }) {
+  if (isError)
+    return <SettingsNote tone="error">Couldn&rsquo;t load podcast settings.</SettingsNote>;
+  return <DotLoader size="sm" label="Loading podcast settings" />;
 }
 
 export function PodcastsSection() {
@@ -34,11 +137,7 @@ export function PodcastsSection() {
   if (!data) {
     return (
       <SettingsPage title="Podcasts">
-        {status.isError ? (
-          <SettingsNote tone="error">Couldn&rsquo;t load podcast settings.</SettingsNote>
-        ) : (
-          <DotLoader size="sm" label="Loading podcast settings" />
-        )}
+        <PodcastsPlaceholder isError={status.isError} />
       </SettingsPage>
     );
   }
@@ -50,7 +149,6 @@ export function PodcastsSection() {
   const intervals = INTERVALS.includes(settings.refreshIntervalMinutes)
     ? INTERVALS
     : [...INTERVALS, settings.refreshIntervalMinutes].sort((a, b) => a - b);
-  const podcastIndex = providers.find((provider) => provider.id === "podcastindex");
 
   return (
     <SettingsPage title="Podcasts">
@@ -120,36 +218,7 @@ export function PodcastsSection() {
         </SettingsRow>
       </SettingsGroup>
 
-      <SettingsGroup
-        title="Downloads"
-        actions={
-          queue.failed ? (
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              disabled={action.isPending}
-              onClick={() => action.mutate("retry-failed")}
-            >
-              Retry failed
-            </button>
-          ) : null
-        }
-      >
-        <div className="podcast-admin__stats">
-          <Stat label="Queued" value={queue.pending} />
-          <Stat label="Downloading" value={queue.downloading} />
-          <Stat label="Waiting for storage" value={queue.awaitingStorage} />
-          <Stat label="Failed" value={queue.failed} />
-        </div>
-        {failed.map((item) => (
-          <SettingsRow
-            key={item.episode_id}
-            label={item.title}
-            help={`${item.podcast} · ${item.error ?? "Unknown error"} · ${item.attempts} attempts`}
-            tone="error"
-          />
-        ))}
-      </SettingsGroup>
+      <DownloadsGroup queue={queue} failed={failed} action={action} />
 
       <SettingsGroup title="Feeds">
         <SettingsRow
@@ -186,40 +255,7 @@ export function PodcastsSection() {
         ))}
       </SettingsGroup>
 
-      <SettingsGroup
-        title="Directories"
-        note="Search and browse use these. Adding a show by RSS URL never needs one."
-      >
-        <SettingsRow label="Apple Podcasts" help="Always on. No account needed." />
-        <SettingsRow
-          label="Podcast Index key"
-          htmlFor="podcast-index-key"
-          help={
-            podcastIndex?.available
-              ? "Podcast Index is on."
-              : "Optional. Get a free key at podcastindex.org to add its search, trending and new shows."
-          }
-        >
-          <SettingsCommitInput
-            id="podcast-index-key"
-            value={settings.podcastIndexKey}
-            autoComplete="off"
-            onCommit={(podcastIndexKey) => save.mutate({ podcastIndexKey })}
-          />
-        </SettingsRow>
-        <SettingsRow label="Podcast Index secret" htmlFor="podcast-index-secret">
-          <SettingsCommitInput
-            id="podcast-index-secret"
-            type="password"
-            autoComplete="new-password"
-            placeholder={settings.hasPodcastIndexSecret ? "Saved" : ""}
-            value=""
-            onCommit={(podcastIndexSecret) => {
-              if (podcastIndexSecret) save.mutate({ podcastIndexSecret });
-            }}
-          />
-        </SettingsRow>
-      </SettingsGroup>
+      <DirectoriesGroup settings={settings} providers={providers} save={save} />
 
       {biggest.length ? (
         <SettingsGroup title="Largest shows on the server">

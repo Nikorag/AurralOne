@@ -6,6 +6,24 @@ import { useDocumentTitle } from "../../hooks/useDocumentTitle";
 import { usePodcastCategory, usePodcastHome } from "../../hooks/usePodcasts";
 import { DirectoryResults, errorText, PodcastsHeader } from "./podcastShared";
 
+function CategoryResults({ podcasts }: { podcasts: ReturnType<typeof usePodcastCategory> }) {
+  if (podcasts.isPending) return <SkeletonSearchResults />;
+  if (podcasts.isError) {
+    return (
+      <StatePanel
+        role="alert"
+        icon={<Mic />}
+        title="Couldn't load this category"
+        message={errorText(podcasts.error, "The podcast directories didn't respond.")}
+        onRetry={() => void podcasts.refetch()}
+        retrying={podcasts.isFetching}
+      />
+    );
+  }
+  if (podcasts.data.podcasts.length) return <DirectoryResults podcasts={podcasts.data.podcasts} />;
+  return <StatePanel icon={<Mic />} title="No podcasts in this category right now" />;
+}
+
 export default function PodcastCategoryPage() {
   const { category = "" } = useParams();
   const home = usePodcastHome();
@@ -15,22 +33,7 @@ export default function PodcastCategoryPage() {
   return (
     <div className="podcast-page">
       <PodcastsHeader title={label} />
-      {podcasts.isPending ? (
-        <SkeletonSearchResults />
-      ) : podcasts.isError ? (
-        <StatePanel
-          role="alert"
-          icon={<Mic />}
-          title="Couldn't load this category"
-          message={errorText(podcasts.error, "The podcast directories didn't respond.")}
-          onRetry={() => void podcasts.refetch()}
-          retrying={podcasts.isFetching}
-        />
-      ) : podcasts.data.podcasts.length ? (
-        <DirectoryResults podcasts={podcasts.data.podcasts} />
-      ) : (
-        <StatePanel icon={<Mic />} title="No podcasts in this category right now" />
-      )}
+      <CategoryResults podcasts={podcasts} />
     </div>
   );
 }
