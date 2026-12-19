@@ -513,10 +513,16 @@ function cleanPatchComments(comments: TagPatch["comments"]) {
 }
 
 function buildId3ReplacementPatch(source: IAudioMetadata, patch: TagPatch): TagPatch {
-  const legacyTags =
-    source.native["ID3v2.3"] ?? source.native["ID3v2.2"] ?? source.native["ID3v2.4"] ?? [];
+  // A file can carry more than one ID3 tag, such as a v2.3 tag followed by a
+  // v2.4 tag. The writer drops user-defined TXXX frames from both, so keep
+  // them from every tag the file has.
+  const id3Tags = [
+    ...(source.native["ID3v2.3"] ?? []),
+    ...(source.native["ID3v2.2"] ?? []),
+    ...(source.native["ID3v2.4"] ?? []),
+  ];
   const native: Record<string, NonNullable<TagPatch["native"]>[string]> = unmappedLegacyTxxx(
-    legacyTags,
+    id3Tags,
     patch,
   );
   const identity = readIdentity(source);
@@ -786,6 +792,11 @@ function resolveTargetAlbumArtist(
   return "";
 }
 
+export type AudioCoverPicture = {
+  data: Uint8Array;
+  format: string;
+};
+
 export async function writeAudioTags(
   filePath: string,
   values: Record<string, TagFieldValue> = {},
@@ -793,7 +804,13 @@ export async function writeAudioTags(
     fillOnly = false,
     identity = null,
     clear = [],
-  }: { fillOnly?: boolean; identity?: object | null; clear?: AudioTagField[] } = {},
+    cover = null,
+  }: {
+    fillOnly?: boolean;
+    identity?: object | null;
+    clear?: AudioTagField[];
+    cover?: AudioCoverPicture | null;
+  } = {},
 ) {
   const metadata = await readMetadata(filePath);
   const current = readFields(metadata);
@@ -812,6 +829,9 @@ export async function writeAudioTags(
     changes.albumArtist === null,
   );
   if (identity) applyIdentityTagPatch(metadata, identity, patch);
+  if (cover) {
+    patch.picture = [{ data: cover.data, format: cover.format, type: "Cover (front)" }];
+  }
   if (Object.keys(patch).length) await updateTags(filePath, metadata, patch);
   return changed;
 }

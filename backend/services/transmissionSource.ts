@@ -6,7 +6,7 @@ import { asAppError } from "../../lib/errors.ts";
 import { DownloadSourceError, type DownloadSource } from "./download/downloadSource.ts";
 import { isAudioFile } from "./downloadJobs/usenetReleaseSearch.ts";
 import { getPathMappings, resolveLocalPath } from "./pathMappings.ts";
-import { fetchTorrent, releaseData, searchReleases } from "./qbittorrentSource.ts";
+import { fetchTorrent, releaseData, releaseId, searchReleases } from "./qbittorrentSource.ts";
 import { transmissionClient } from "./transmissionClient.ts";
 
 const CHECKING = new Set([1, 2]);
@@ -53,13 +53,13 @@ export const transmissionSource = {
   id: "transmission",
   staging: "transmission",
   albums: {
-    async search(album, { upgrade }) {
-      const ranked = await searchReleases(album, upgrade).catch((error: unknown) => {
+    async search(album, { upgrade, denied }) {
+      const ranked = await searchReleases(album, upgrade, denied).catch((error: unknown) => {
         if (error instanceof DownloadSourceError) throw error;
         throw new DownloadSourceError(`Prowlarr search failed: ${failure(error)}`);
       });
       return ranked.map(({ raw, resolvedAlbumName }) => ({
-        id: raw.release.guid || String(raw.downloadUrl),
+        id: releaseId(raw.release.guid) || String(raw.downloadUrl),
         title: String(resolvedAlbumName),
         artist: album.artist || raw.release.title,
         data: { downloadUrl: raw.release.downloadUrl, magnetUrl: raw.release.magnetUrl },

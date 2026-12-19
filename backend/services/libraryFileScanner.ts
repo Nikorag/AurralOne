@@ -398,6 +398,7 @@ function buildMetadataRecord(metadata: ScannedMetadata, filePath: string, rootPa
     title,
   });
 
+  const { genres: _ignoredGenres, ...nonGenreTags } = common;
   return {
     ...keys,
     artistMbid: artist.artistMbid,
@@ -417,8 +418,8 @@ function buildMetadataRecord(metadata: ScannedMetadata, filePath: string, rootPa
     discNumber,
     albumArtist: artist.taggedAlbumArtist || artist.artistName,
     releaseDate,
-    artistMetadata: { tags: common },
-    albumMetadata: { tags: common },
+    artistMetadata: { tags: nonGenreTags },
+    albumMetadata: { tags: nonGenreTags },
     trackMetadata: { tags: common },
     ...buildRecordQuality(metadata.format),
   };
@@ -1012,11 +1013,14 @@ function persistIndexedAlbumAndTrack(params: {
     downloadedByAurral: params.downloadedByAurral,
     effectiveSyncSearch: params.effectiveSyncSearch,
   });
+  const monitored =
+    params.source === "readonly" ? false : params.source !== "aurral" || params.downloadedByAurral;
   linkLibraryAlbumTrack({
     albumId: album.id,
     trackId: track.id,
     discNumber: params.record.discNumber,
     trackNumber: params.record.trackNumber,
+    monitored,
     keepPosition: true,
     syncSearch: params.effectiveSyncSearch,
   });

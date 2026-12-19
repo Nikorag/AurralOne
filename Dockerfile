@@ -1,6 +1,6 @@
-FROM node:26.14.0-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS node-base
+FROM node:26.15.1-trixie-slim@sha256:733cc443cf6497f7bbaa3e522c0367f36a806b53713eae68cbc28bfbc5e8849b AS node-base
 
-FROM ghcr.io/voidzero-dev/vite-plus:1.9.0@sha256:31298f327abbf5956873e1be92ae9f3d94847c1f1c8d9232b5cee713f91fd519 AS vite-plus
+FROM ghcr.io/voidzero-dev/vite-plus:1.10.0@sha256:957b6ca9cd859e902b1f7ad41fc280dfeb9b7756f7c994fc7e75474cfa7c69bc AS vite-plus
 
 FROM mwader/static-ffmpeg:9.1@sha256:dd09509d8c2152bfa601c8c20e3dd166bde906d37951b9f7e8bbd922267f5ac9 AS ffmpeg
 
@@ -24,6 +24,7 @@ COPY --chown=vp:vp scripts/build-backend.mts ./scripts/
 ARG APP_VERSION=unknown
 ARG GITHUB_REPO=lklynet/aurral
 ARG RELEASE_CHANNEL=stable
+ARG VITE_SUPPORTER_CHECKOUT_URL
 ENV VITE_APP_VERSION=$APP_VERSION
 ENV VITE_GITHUB_REPO=$GITHUB_REPO
 ENV VITE_RELEASE_CHANNEL=$RELEASE_CHANNEL
@@ -63,8 +64,8 @@ RUN --mount=from=cloudflared,target=/src \
     cp /src/usr/local/bin/cloudflared /cloudflared/usr/local/bin/ && \
     find /cloudflared -exec touch -d @0 {} +
 
-ADD --chmod=755 --checksum=sha256:72dc239eb5d7706361f166198753981d5353ef2d44672d0a5034a57ce595b26d \
-    https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp \
+ADD --chmod=755 --checksum=sha256:64dc23fcd1838b1c085d20b4e60c63add7d8847f93348f58f28dc91ddf9a07cf \
+    https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp \
     /yt-dlp/usr/local/bin/yt-dlp
 RUN find /yt-dlp -exec touch -d @0 {} +
 
@@ -76,11 +77,14 @@ RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-reco
     fontconfig \
     fonts-dejavu-core \
     fonts-noto-color-emoji \
+    fonts-noto-cjk \
     python3 \
     ca-certificates \
     libjemalloc2 \
     tini \
     && rm -rf /var/lib/apt/lists/* \
+    && rm -f /usr/share/fonts/opentype/noto/NotoSerifCJK-*.ttc /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc \
+    && fc-cache -f \
     && groupadd --gid 1001 nodejs \
     && useradd --uid 1001 --gid nodejs --shell /usr/sbin/nologin --create-home nodejs \
     && mkdir -p /config \

@@ -1,3 +1,4 @@
+import "../helpers/unpacedMetadata.ts";
 import { test, beforeEach, afterAll, vi } from "vite-plus/test";
 import assert from "node:assert/strict";
 import {
@@ -5,15 +6,6 @@ import {
   resetDatabase,
   setupIsolatedBackend,
 } from "../helpers/backendTestHarness.ts";
-
-vi.mock("../../backend/services/apiClients/rateLimiter.ts", async (importOriginal) => {
-  const { default: createRateLimiter } =
-    await importOriginal<typeof import("../../backend/services/apiClients/rateLimiter.ts")>();
-  return {
-    default: (_minTime: number, options: Parameters<typeof createRateLimiter>[1]) =>
-      createRateLimiter(0, options),
-  };
-});
 
 const [
   isolatedState,
@@ -445,8 +437,22 @@ test("a scheduled refresh retries right away when a chart is missing", async () 
   );
 });
 
-test("trending top songs and genre charts attach owned Library tracks when available", async () => {
+test("trending matches Library songs and only identifies unambiguous chart albums", async () => {
+  const albumMbid = "80000000-0000-4000-8000-000000000011";
+  const band = libraryStore.upsertLibraryArtist({
+    identityKey: `mbid:${ARTIST_MBID}`,
+    mbid: ARTIST_MBID,
+    name: "Band 1",
+  });
+  const addRecord = (id: string) =>
+    libraryStore.upsertLibraryAlbum({
+      identityKey: `release-group:${id}`,
+      releaseGroupMbid: id,
+      artistId: band.id,
+      title: "RECORD 1",
+    });
   await refreshAt(DAY_ONE);
+  addRecord(albumMbid);
   const seedTrack = (id: number) => {
     const artist = libraryStore.upsertLibraryArtist({
       identityKey: `artist:${id}`,
@@ -508,6 +514,16 @@ test("trending top songs and genre charts attach owned Library tracks when avail
   const ownedGenreSongId = seedTrack(501);
 
   const charts = getTrendingCharts(USER_ID);
+  assert.deepEqual(
+    charts.albums?.map(({ mbid, artistMbid }) => [mbid, artistMbid]),
+    [
+      [albumMbid, ARTIST_MBID],
+      [null, null],
+      [null, null],
+    ],
+  );
+  addRecord("80000000-0000-4000-8000-000000000012");
+  assert.equal(getTrendingCharts(USER_ID).albums?.[0]?.mbid, null);
   assert.deepEqual(
     charts.songs?.items.map((item) => [item.trackName, item.owned?.libraryTrackId ?? null]),
     [

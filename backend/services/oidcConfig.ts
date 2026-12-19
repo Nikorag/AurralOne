@@ -1,7 +1,7 @@
 import * as v from "valibot";
 import { decryptWithKey, encryptWithKey } from "../config/encryption.ts";
 import { dbOps } from "../db/helpers/index.ts";
-import { getOrCreateEncryptionKey } from "../db/helpers/settings.ts";
+import { getSettingsEncryptionKey } from "../db/helpers/rawSettings.ts";
 import { lenient } from "../db/helpers/storedSchemas.ts";
 
 const SETTING_KEY = "oidc";
@@ -90,7 +90,7 @@ export function resolveOidcConfig() {
     envValue(field) || String(stored?.[field] ?? "").trim() || fallback;
   const enabledEnv = envValue("enabled");
   const storedSecret = stored?.clientSecret
-    ? String(decryptWithKey(stored.clientSecret, getOrCreateEncryptionKey()) ?? "").trim()
+    ? String(decryptWithKey(stored.clientSecret, getSettingsEncryptionKey()) ?? "").trim()
     : "";
   const locked: Record<OidcField, boolean> = {
     enabled: !!envValue("enabled"),
@@ -174,7 +174,7 @@ export function saveOidcSettings(patch: OidcSettingsPatch) {
     if (field === "clientSecret") {
       if (patch.clearClientSecret) delete next.clientSecret;
       else if (patch.clientSecret?.trim()) {
-        next.clientSecret = encryptWithKey(patch.clientSecret.trim(), getOrCreateEncryptionKey());
+        next.clientSecret = encryptWithKey(patch.clientSecret.trim(), getSettingsEncryptionKey());
       }
     } else if (field === "enabled") {
       if (patch.enabled !== undefined) next.enabled = patch.enabled;

@@ -44,8 +44,6 @@ const RESET_TABLES = [
   "friend_library_downloads",
   "friend_library_grants",
   "connected_friend_libraries",
-  "inbox_items",
-  "news_articles",
   "trending_chart_days",
   "trending_charts",
   "users",
@@ -57,6 +55,7 @@ const RESET_TABLES = [
   "artist_overrides",
   "library_file_operation_items",
   "library_file_operations",
+  "sound_groups",
   "library_media_files",
   "library_album_tracks",
   "library_tracks",
@@ -64,7 +63,11 @@ const RESET_TABLES = [
   "library_artists",
   "custom_artwork",
   "library_scan_runs",
+  "library_catalog_genres",
+  "library_entity_genres",
   "library_search_documents",
+  "plugin_user_settings",
+  "plugin_user_preferences",
   "plugins",
   "plugin_dev_keys",
   "settings",
@@ -126,6 +129,7 @@ export function resetDatabase(db: Database.Database) {
   for (const table of RESET_TABLES) {
     db.prepare(`DELETE FROM ${table}`).run();
   }
+  db.prepare("UPDATE sound_index SET changes=0,indexed=0").run();
   db.prepare("INSERT INTO settings (key, value) VALUES ('schemaVersion', ?)").run(
     String(SCHEMA_VERSION),
   );
