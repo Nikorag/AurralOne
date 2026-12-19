@@ -6,7 +6,13 @@ let openidClientReady: Promise<typeof OpenIdClient> | undefined;
 const loadOpenIdClient = () => (openidClientReady ??= import("openid-client"));
 import { db } from "../config/db-sqlite.ts";
 import { createSession } from "../config/session-helpers.ts";
-import { createSystemProvisionedUser, toResolvedUser, parseCsv, pruneExpired } from "./auth.ts";
+import {
+  createSystemProvisionedUser,
+  toResolvedUser,
+  parseCsv,
+  pruneExpired,
+  buildAuthCallbackUrl,
+} from "./auth.ts";
 import { userOps, userIdentityOps } from "../db/helpers/index.ts";
 import { isOidcConfigComplete, resolveOidcConfig } from "./oidcConfig.ts";
 
@@ -350,14 +356,6 @@ function resolveOidcSessionUser(config: { issuer: string }, claims: OidcClaims) 
   return toResolvedUser(provisionUser());
 }
 
-function buildCallbackUrl(query: Record<string, string>) {
-  const redirectUri = getRequiredConfig()?.redirectUri;
-  if (!redirectUri) throw new Error("OIDC redirect URI is required");
-  const url = new URL(redirectUri);
-  for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value);
-  return url;
-}
-
 export async function startOidcLogin({
   mode = "login",
   linkUserId = null,
@@ -455,7 +453,7 @@ export const oidcCallbackRedirect = (
 };
 
 export async function handleOidcCallback(
-  query: Record<string, string>,
+  query: Record<string, string | undefined>,
   cookie: string | undefined,
 ) {
   if (!isOidcEnabled()) {
@@ -473,12 +471,16 @@ export async function handleOidcCallback(
 
   const client = await loadOpenIdClient();
   const { config, oidc } = await getDiscoveryConfig();
-  const tokens = await client.authorizationCodeGrant(oidc, buildCallbackUrl(query), {
-    pkceCodeVerifier: pending.codeVerifier,
-    expectedState: state,
-    expectedNonce: pending.nonce,
-    idTokenExpected: true,
-  });
+  const tokens = await client.authorizationCodeGrant(
+    oidc,
+    buildAuthCallbackUrl(config.redirectUri, query),
+    {
+      pkceCodeVerifier: pending.codeVerifier,
+      expectedState: state,
+      expectedNonce: pending.nonce,
+      idTokenExpected: true,
+    },
+  );
 
   const claims = await fetchEffectiveClaims(oidc, tokens, tokens.claims() || {});
   assertOidcGroupAllowed(claims);

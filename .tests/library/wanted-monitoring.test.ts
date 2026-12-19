@@ -102,9 +102,12 @@ async function createLibraryJob({
     title: `Wanted Track ${sequence}`,
     artistName: artist.name,
   });
-  libraryStore.linkLibraryAlbumTrack({ albumId: album.id, trackId: track.id, trackNumber: 1 });
-  if (!trackMonitored)
-    db.prepare("UPDATE library_tracks SET monitored = 0 WHERE id = ?").run(track.id);
+  libraryStore.linkLibraryAlbumTrack({
+    albumId: album.id,
+    trackId: track.id,
+    trackNumber: 1,
+    monitored: trackMonitored,
+  });
 
   const jobId = downloadTracker.addJob(
     {
@@ -380,6 +383,21 @@ test("/api/playlists/wanted returns only missing and cutoff-unmet jobs with acti
     assert.deepEqual(
       wanted.map((job) => job.id),
       [unclassifiedCutoffJob, cutoffJob, missingJob],
+    );
+    const upgrades = await request<{ total: number; items: { id: string }[] }>(
+      "/api/playlists/wanted/page?view=upgrades&offset=1",
+    );
+    assert.equal(upgrades.total, 2);
+    assert.deepEqual(
+      upgrades.items.map((job) => job.id),
+      [cutoffJob],
+    );
+    const missing = await request<{ total: number; items: { id: string }[] }>(
+      "/api/playlists/wanted/page?view=missing",
+    );
+    assert.deepEqual(
+      missing.items.map((job) => job.id),
+      [missingJob],
     );
     const byId = new Map(wanted.map((job) => [job.id, job]));
     assert.equal(byId.has(upgradedCutoffJob), false);

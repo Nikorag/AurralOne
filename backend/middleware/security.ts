@@ -60,7 +60,7 @@ const buildCsp = (oidcDomain: string) =>
     "form-action 'self'",
     "img-src 'self' data: blob: https:",
     "object-src 'none'",
-    "script-src 'self'",
+    "script-src 'self' 'wasm-unsafe-eval'",
     "script-src-attr 'none'",
     "style-src 'self' 'unsafe-inline'",
     `connect-src ${["'self'", "ws:", "wss:", shareOrigin, process.env.AUTH_PROXY_DOMAIN, oidcDomain]

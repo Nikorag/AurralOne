@@ -2,6 +2,11 @@ import type { PlaylistCoverLayout } from "./playlistCoverTemplates.ts";
 import getSharp from "./sharpConfig.ts";
 
 export const mediaWorkerCommands = {
+  async analyzeSmartRepeat(filePath: string) {
+    const { analyzeSmartRepeatFile } = await import("./smartRepeatAnalysis.ts");
+    return analyzeSmartRepeatFile(filePath);
+  },
+
   async inspectImage(base64: string, maxPixels: number) {
     const sharp = await getSharp();
     const metadata = await sharp(Buffer.from(base64, "base64"), {
@@ -109,11 +114,6 @@ export const mediaWorkerCommands = {
   async youtubeArtistVideoSearch(artistName: string, channelId: string | null) {
     const { youtubeArtistVideoSearch } = await import("./apiClients/youtube.ts");
     return youtubeArtistVideoSearch.fetch(artistName, channelId);
-  },
-
-  async youtubeSongSearch(query: string) {
-    const { youtubeSongSearch } = await import("./apiClients/youtube.ts");
-    return youtubeSongSearch.search(query);
   },
 
   async youtubeMusicPlaylist(playlistId: string, forceRefresh: boolean) {

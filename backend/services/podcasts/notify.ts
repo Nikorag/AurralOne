@@ -1,9 +1,6 @@
 import { db } from "../../config/db-sqlite.ts";
-import { dbOps } from "../../db/helpers/index.ts";
 
 const RECENT_MS = 14 * 86_400_000;
-const KEEP_MS = 30 * 86_400_000;
-const MAX_SEPARATE = 3;
 
 export function notifyNewEpisodes(podcastId: number, episodeIds: number[], now = Date.now()) {
   if (!episodeIds.length) return;
@@ -30,40 +27,6 @@ export function notifyNewEpisodes(podcastId: number, episodeIds: number[], now =
     )
     .all(...episodeIds, now - RECENT_MS);
   if (!recent.length) return;
-
-  const items =
-    recent.length <= MAX_SEPARATE
-      ? recent.map((episode) => ({
-          sourceKey: `episode:${episode.id}`,
-          title: episode.title,
-          imageUrl: episode.image_url ?? podcast.image_url,
-          episodeId: episode.id,
-        }))
-      : [
-          {
-            sourceKey: `batch:${podcastId}:${now}`,
-            title: `${recent.length} new episodes`,
-            imageUrl: podcast.image_url,
-            episodeId: null,
-          },
-        ];
-
-  for (const { user_id: userId } of followers) {
-    for (const item of items) {
-      dbOps.upsertInboxItem({
-        userId,
-        kind: "podcast",
-        sourceKey: item.sourceKey,
-        title: item.title,
-        subtitle: podcast.title,
-        href: `/podcasts/${podcastId}`,
-        imageUrl: item.imageUrl,
-        metadata: { podcastId, episodeId: item.episodeId },
-        expiresAt: now + KEEP_MS,
-        createdAt: now,
-      });
-    }
-  }
 
   void import("../notificationService.ts").then(({ notifyPodcastEpisode }) =>
     notifyPodcastEpisode({

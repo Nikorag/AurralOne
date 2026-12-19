@@ -284,6 +284,7 @@ function buildAlbumGrabRow(
     jobRemoved: false,
     canControl: false,
     canReview: false,
+    progress: null,
     kind: "album_download",
     source: "aurral",
     trackName: null,

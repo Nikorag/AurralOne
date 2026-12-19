@@ -3,9 +3,9 @@ import {
   AlertCircle,
   Check,
   Download,
-  Ellipsis,
   ListEnd,
   ListStart,
+  MoreHorizontal,
   Mic,
   Pause,
   Play,
@@ -337,7 +337,7 @@ export function EpisodeRow({
         <LibraryItemMenu
           label={episode.title}
           contextMenu={false}
-          triggerIcon={<Ellipsis aria-hidden="true" />}
+          triggerIcon={<MoreHorizontal aria-hidden="true" />}
           triggerLabel="Episode options"
           triggerClassName="btn btn-ghost btn-icon btn-xs"
           items={items}

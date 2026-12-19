@@ -9,7 +9,10 @@ import type { playlistMbidEnrichmentSchema } from "../playlistMbidEnrichmentWork
 import type { libraryScanSchema } from "../libraryScanWorker.ts";
 import type { libraryFileJobSchema } from "../libraryFiles/libraryFileWorker.ts";
 import type { discoveryRefreshSchema } from "../discoveryRefreshWorker.ts";
-import type { discoveryUserRefreshSchema } from "../discoveryUserRefreshWorker.ts";
+import type {
+  discoveryUserRefreshSchema,
+  discoveryPlaylistSchema,
+} from "../discoveryUserRefreshWorker.ts";
 import type { queuedNotificationSchema } from "../notificationService.ts";
 import type { playEventDeliverySchema } from "../playEventService.ts";
 import type { podcastDownloadSchema } from "../podcasts/downloads.ts";
@@ -48,12 +51,7 @@ export const releaseMetadataQueue = systemQueue("release-metadata-refresh", {
 export const maintenanceTaskQueue = systemQueue("system-task-maintenance", {
   timeoutMs: 15 * MINUTE,
   label: "Background maintenance",
-  description: "Runs cleanup, news and chart refreshes, and playlist schedule checks.",
-});
-export const inboxTaskQueue = systemQueue("system-task-inbox", {
-  timeoutMs: 15 * MINUTE,
-  label: "Inbox refreshes",
-  description: "Refreshes the Inbox.",
+  description: "Runs cleanup, chart refreshes, and playlist schedule checks.",
 });
 export const playbackTaskQueue = systemQueue("playback", {
   timeoutMs: 2 * HOUR,
@@ -208,6 +206,20 @@ export const discoveryUserRefreshQueue = defineQueue<
   },
 });
 
+export const discoveryPlaylistQueue = defineQueue<v.InferOutput<typeof discoveryPlaylistSchema>>({
+  name: "discovery-playlists",
+  label: "Made for you",
+  description: "Builds personal playlists from recommendations and listening history.",
+  group: WORKER_GROUP,
+  leaseMs: HOUR,
+  maxAttempts: 3,
+  retryDelayMs: 5 * MINUTE,
+  timeoutMs: HOUR,
+  skipInTest: true,
+  start: (): Promise<unknown> =>
+    import("../discoveryUserRefreshWorker.ts").then((m) => m.startDiscoveryPlaylistWorker()),
+});
+
 export const notificationQueue = defineQueue<v.InferOutput<typeof queuedNotificationSchema>>({
   name: "notifications",
   label: "Notifications",
@@ -276,4 +288,18 @@ export const podcastImportQueue = defineQueue<v.InferOutput<typeof podcastImport
   skipInTest: true,
   start: (): Promise<unknown> =>
     import("../podcastWorker.ts").then((m) => m.startPodcastImportWorker()),
+});
+
+export const audioAnalysisQueue = defineQueue<{ waitingForResources?: boolean }>({
+  name: "audio-analysis",
+  label: "Audio analysis",
+  description: "Analyzes tempo and sound for Library mixes, song radio and Autoplay.",
+  group: WORKER_GROUP,
+  leaseMs: HOUR,
+  maxAttempts: 3,
+  retryDelayMs: MINUTE,
+  timeoutMs: 20 * MINUTE,
+  skipInTest: true,
+  start: (): Promise<unknown> =>
+    import("../audioProfiles/worker.ts").then((m) => m.startAudioAnalysisWorker()),
 });

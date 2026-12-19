@@ -4,6 +4,7 @@ import { parseFile } from "./musicMetadata.ts";
 import { db } from "../config/db-sqlite.ts";
 import type { LibraryMediaFilesRow } from "../db/rows.ts";
 import { indexUnmonitoredJobs } from "./unmonitoredJobs.ts";
+import { monitoredMediaCondition } from "./monitoring.ts";
 import { getEnabledDownloadSources, upgradeSourceIds } from "./downloadSourceService.ts";
 import {
   downloadTracker,
@@ -170,10 +171,9 @@ function listLibraryUpgradeCandidates(profile: QualityProfile) {
       `SELECT media.path, media.track_id, media.album_id, media.quality_json,
        COALESCE(album.release_group_mbid, album.mbid) AS album_mbid
      FROM library_media_files AS media
-     JOIN library_tracks AS track ON track.id = media.track_id
      LEFT JOIN library_albums AS album ON album.id = media.album_id
      WHERE media.source = 'aurral' AND media.available = 1
-       AND track.monitored = 1
+       AND ${monitoredMediaCondition("media")}
      ORDER BY media.id`,
     )
     .iterate()) {
@@ -191,11 +191,15 @@ function listLibraryUpgradeCandidates(profile: QualityProfile) {
   return candidates;
 }
 
+function upgradeInterval(days: number, misses = 0) {
+  return Math.max(days, Math.min(14, days * misses)) * DAY_MS;
+}
+
 function buildCompletedJobUpgradeCandidate({
   job,
   filePath,
   force,
-  dueBefore,
+  now,
   profile,
   isUnmonitored,
   unclassifiedPaths,
@@ -203,7 +207,7 @@ function buildCompletedJobUpgradeCandidate({
   job: ReturnType<typeof listCompletedTracks>[number];
   filePath: string;
   force: boolean;
-  dueBefore: number;
+  now: number;
   profile: QualityProfile;
   isUnmonitored: ReturnType<typeof indexUnmonitoredJobs>;
   unclassifiedPaths: Set<string>;
@@ -220,7 +224,15 @@ function buildCompletedJobUpgradeCandidate({
         unclassifiedPaths.delete(filePath);
       }
       if (getQualityState({ tier: current?.qualityTier }, profile) === "preferred") return {};
-      if (!force && Number(current?.qualityUpgradeCheckedAt || 0) > dueBefore) return {};
+      if (
+        current &&
+        !force &&
+        current.qualityUpgradeCheckedAt &&
+        current.qualityUpgradeCheckedAt +
+          upgradeInterval(profile.intervalDays, current.qualityUpgradeMisses) >
+          now
+      )
+        return {};
       return prepareQualityUpgrade(current, isUnmonitored);
     },
   };
@@ -253,7 +265,7 @@ async function listUpgradeCandidatesByAlbum({
   profile: QualityProfile;
   isUnmonitored: ReturnType<typeof indexUnmonitoredJobs>;
 }) {
-  const dueBefore = Date.now() - profile.intervalDays * DAY_MS;
+  const now = Date.now();
   const albums = new Map<string, UpgradeCandidate[]>();
   const collect = (albumKey: string, candidate: UpgradeCandidate) =>
     albums.set(albumKey, [...(albums.get(albumKey) || []), candidate]);
@@ -271,7 +283,7 @@ async function listUpgradeCandidatesByAlbum({
         job,
         filePath,
         force,
-        dueBefore,
+        now,
         profile,
         isUnmonitored,
         unclassifiedPaths,
